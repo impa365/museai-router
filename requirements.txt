@@ -7,3 +7,4 @@ requests>=2.31
 python-multipart>=0.0.9
 truststore>=0.10
 PySocks>=1.7
+qrcode[pil]>=7.4

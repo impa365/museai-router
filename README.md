@@ -40,6 +40,7 @@ museai-router/
 | Multi-conta + failover + proxy por conta | ✅ |
 | Painel admin | ✅ `/admin` com login, CSRF e auditoria |
 | API key gerenciável + CORS restrito | ✅ |
+| Doação PIX (QR + copia e cola) | ✅ `/donate` |
 | Leitura de quota do muse.ai | ✅ `/accounts/{id}/quota` |
 | Cliente Playwright (página quente por conta) | ✅ funcionando |
 
@@ -370,6 +371,10 @@ O endpoint `POST /accounts/{id}/probe` salva screenshot/HTML da página para dep
 | POST | `/admin/password` | sessão/API key | troca a senha |
 | POST | `/admin/api-key` | sessão/API key | gera/desativa API key |
 | GET | `/admin/audit` | sessão/API key | últimos eventos |
+| GET | `/donate` | não | página de doação PIX |
+| GET | `/donate/info` | não | BR Code PIX (copia e cola) |
+| GET | `/donate/qr.svg` | não | QR Code em SVG |
+| GET | `/donate/qr.png` | não | QR Code em PNG |
 | GET | `/v1/models` | não | modelos (spark, image, video) |
 | POST | `/v1/chat/completions` | API key* | chat (normal ou SSE real) |
 | POST | `/v1/responses` | API key* | Codex/Responses API (texto) |
@@ -384,6 +389,22 @@ O endpoint `POST /accounts/{id}/probe` salva screenshot/HTML da página para dep
 | GET | `/v1/media/{name}` | não | serve imagem/vídeo gerado |
 
 \* `/v1/*` exige API key **somente se ela estiver ativada** (Painel → Segurança). `/accounts` e `/admin/*` sempre exigem sessão do painel ou API key.
+
+---
+
+## Doação
+
+Se o projeto te ajudou, você pode apoiar via PIX. O QR já contém a chave; qualquer valor.
+
+![QR Code PIX](docs/donate-qr.png)
+
+**PIX copia e cola:**
+
+```text
+00020101021126590014br.gov.bcb.pix0115pix@impa365.com0218DOACAO MUSE ROUTER5204000053039865802BR5907IMPA3656006BRASIL62070503***63049134
+```
+
+Com o router rodando, a mesma página fica em `http://127.0.0.1:8787/donate` (QR + botão copiar).
 
 ---
 

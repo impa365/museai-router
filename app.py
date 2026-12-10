@@ -40,6 +40,14 @@ from muse_client import (
     normalize_reference,
     renew_session,
 )
+from pix import (
+    PIX_CITY,
+    PIX_DESCRIPTION,
+    PIX_NAME,
+    build_pix_payload,
+    qr_png,
+    qr_svg,
+)
 from vault import CookieVault
 
 VERSION = "0.4.0"
@@ -350,7 +358,11 @@ async def _security_headers(request: Request, call_next):
     response.headers.setdefault(
         "Permissions-Policy", "camera=(), microphone=(), geolocation=()",
     )
-    if request.url.path == "/admin" or request.url.path.startswith("/admin/"):
+    if (
+        request.url.path in ("/admin", "/donate")
+        or request.url.path.startswith("/admin/")
+        or request.url.path.startswith("/donate/")
+    ):
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; img-src 'self' data: blob:; "
             "media-src 'self' blob:; style-src 'self' 'unsafe-inline'; "
@@ -1585,6 +1597,68 @@ def admin_status() -> dict[str, Any]:
             "tls": False,
         },
     }
+
+
+DONATE_HTML = BASE_DIR / "donate.html"
+DONATE_JS = BASE_DIR / "donate.js"
+
+
+def _donate_amount(valor: str | None) -> float | None:
+    if not valor:
+        return None
+    try:
+        amount = float(str(valor).replace(",", "."))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="valor_invalido")
+    if amount <= 0 or amount > 1_000_000:
+        raise HTTPException(status_code=400, detail="valor_invalido")
+    return round(amount, 2)
+
+
+@app.get("/donate", response_class=HTMLResponse)
+def donate_page():
+    try:
+        return DONATE_HTML.read_text(encoding="utf-8")
+    except OSError:
+        return HTMLResponse("<h1>donate.html não encontrado</h1>", status_code=500)
+
+
+@app.get("/donate/assets/donate.js")
+def donate_script():
+    return FileResponse(DONATE_JS, media_type="application/javascript")
+
+
+@app.get("/donate/info")
+def donate_info(valor: str | None = None) -> dict[str, Any]:
+    amount = _donate_amount(valor)
+    return {
+        "ok": True,
+        "payload": build_pix_payload(amount),
+        "amount": amount,
+        "name": PIX_NAME,
+        "city": PIX_CITY,
+        "description": PIX_DESCRIPTION,
+    }
+
+
+@app.get("/donate/qr.svg")
+def donate_qr_svg(valor: str | None = None):
+    amount = _donate_amount(valor)
+    return Response(
+        content=qr_svg(build_pix_payload(amount)),
+        media_type="image/svg+xml",
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
+
+
+@app.get("/donate/qr.png")
+def donate_qr_png(valor: str | None = None):
+    amount = _donate_amount(valor)
+    return Response(
+        content=qr_png(build_pix_payload(amount)),
+        media_type="image/png",
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
 
 
 async def _keepalive_loop() -> None:

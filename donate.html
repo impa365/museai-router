@@ -1,0 +1,35 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- Copyright (C) 2026 Impa365 -->
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Apoiar · Muse Router</title>
+  <link rel="stylesheet" href="/admin/assets/admin.css">
+</head>
+<body>
+  <div class="login-screen">
+    <div class="login-glow"></div>
+    <div class="login-card donate-card">
+      <div class="brand-mark">M</div>
+      <span class="eyebrow">APOIAR O PROJETO</span>
+      <h1>Doação via PIX</h1>
+      <p class="muted">Escaneie o QR Code ou copie o código. Qualquer valor.</p>
+
+      <div class="donate-qr">
+        <img src="/donate/qr.svg" alt="QR Code PIX para doação">
+      </div>
+
+      <label for="pixCode">PIX copia e cola</label>
+      <textarea id="pixCode" rows="4" readonly placeholder="carregando…"></textarea>
+      <button id="copyPix" class="btn primary wide" type="button">Copiar código PIX</button>
+      <p class="hint">O código já contém a chave. Não precisa digitar e-mail.</p>
+      <p class="license-note">© 2026 Impa365 · AGPL-3.0 · <a href="https://github.com/impa365/museai-router" target="_blank" rel="noopener">código-fonte</a></p>
+      <p class="license-note"><a href="/admin">voltar ao painel</a></p>
+    </div>
+  </div>
+  <script src="/donate/assets/donate.js"></script>
+</body>
+</html>
