@@ -8,6 +8,15 @@ API local no estilo OpenAI para o **muse.ai**, usando a sessão importada pela e
 
 > **Projeto independente, não afiliado ao muse.ai.** A automação usa a interface web e pode violar os Termos de Uso do serviço. Use por sua conta e risco, de preferência com uma conta secundária.
 
+> [!WARNING]
+> **🚨 RISCOS**
+>
+> - ⛔ A conta pode ser suspensa
+> - 📜 Pode violar os termos de uso do serviço
+> - 🔐 Os cookies de sessão podem expor a conta inteira
+>
+> **⚠️ ATENÇÃO:** projeto para usar **serviço pago de IA via sessão de navegador**. Não é uma API oficial. Use uma conta secundária e leia o aviso completo em [DISCLAIMER.md](DISCLAIMER.md).
+
 ```text
 Extensão (cookies HttpOnly) → POST /connect/muse/cookie → cofre criptografado
 Cliente (OpenAI SDK/curl)  → POST /v1/chat/completions → muse.ai (Playwright headless)
@@ -540,5 +549,6 @@ Se você precisa de uso fechado, white-label, SLA ou distribuição sem as obrig
 
 - Contribuições: [CONTRIBUTING.md](CONTRIBUTING.md) (inclui o CLA que permite o modelo dual).
 - Segurança: [SECURITY.md](SECURITY.md).
+- **Aviso de risco e uso:** [DISCLAIMER.md](DISCLAIMER.md).
 - O painel mostra o link “Código-fonte · AGPL” no rodapé, cumprindo o espírito da seção 13 da AGPL.
 - Projeto independente, **não afiliado ao muse.ai**.
