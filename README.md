@@ -384,3 +384,18 @@ O endpoint `POST /accounts/{id}/probe` salva screenshot/HTML da página para dep
 | GET | `/v1/media/{name}` | não | serve imagem/vídeo gerado |
 
 \* `/v1/*` exige API key **somente se ela estiver ativada** (Painel → Segurança). `/accounts` e `/admin/*` sempre exigem sessão do painel ou API key.
+
+---
+
+## Licença
+
+**AGPL-3.0-or-later** — veja [LICENSE](LICENSE).
+
+A AGPL é copyleft forte: se você modificar o projeto e oferecê-lo como serviço de rede, precisa disponibilizar o código-fonte da sua versão aos usuários. Isso mantém o projeto aberto mesmo quando alguém o usa como SaaS.
+
+Se você precisa de uso fechado, white-label, SLA ou distribuição sem as obrigações da AGPL, existe **licença comercial**: [COMMERCIAL.md](COMMERCIAL.md).
+
+- Contribuições: [CONTRIBUTING.md](CONTRIBUTING.md) (inclui o CLA que permite o modelo dual).
+- Segurança: [SECURITY.md](SECURITY.md).
+- O painel mostra o link “Código-fonte · AGPL” no rodapé, cumprindo o espírito da seção 13 da AGPL.
+- Projeto independente, **não afiliado ao muse.ai**.

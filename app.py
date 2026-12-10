@@ -1,4 +1,6 @@
 # -*- coding: utf-8 -*-
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Impa365
 """Muse Router — API local compatível com OpenAI para o muse.ai.
 
 Modos:

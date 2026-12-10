@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 Impa365 */
 /* Muse Router Connector — importa a sessão do muse.ai para o router. */
 const DEFAULT_ROUTER = 'http://127.0.0.1:8787';
 const IMPORTANT = ['hatch_sess', 'hatch_gw', 'hatch_vml', 'hatch_native_auth_device'];

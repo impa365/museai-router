@@ -1,4 +1,6 @@
 # -*- coding: utf-8 -*-
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Impa365
 """Abre o muse.ai headless com a conta do cofre e salva screenshot/HTML."""
 from __future__ import annotations
 

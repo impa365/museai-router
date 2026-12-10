@@ -164,3 +164,9 @@ Por baixo, ele usa um **Playwright headless** com o `storage_state` salvo (sem a
 | `popup.js` | lê cookies, testa router, envia sessão |
 | `mock_router.py` | router falso para testar hoje |
 | `icons/` | ícones |
+
+---
+
+## Licença
+
+AGPL-3.0-or-later. Veja [../LICENSE](../LICENSE). Para uso fechado/SaaS proprietário, veja [../COMMERCIAL.md](../COMMERCIAL.md).

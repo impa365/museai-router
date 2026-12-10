@@ -1,4 +1,6 @@
 # -*- coding: utf-8 -*-
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Impa365
 """Clientes do muse.ai.
 
 MockClient: responde localmente para testar a API sem navegador.

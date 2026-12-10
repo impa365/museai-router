@@ -1,4 +1,6 @@
 # -*- coding: utf-8 -*-
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Impa365
 """Cofre criptografado de sessões do muse.ai.
 
 Guarda as cookies + cookie_header + user_agent de cada conta.

@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Impa365
 """Router mock para testar a extensão Muse Router Connector.
 
 Não persiste cookies. Só valida o payload e mostra os nomes recebidos.
