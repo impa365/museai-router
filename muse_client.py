@@ -588,20 +588,30 @@ _POLL_JS = r"""() => {
   els.sort((a, b) => b.scrollHeight - a.scrollHeight);
   if (els[0]) els[0].scrollTop = els[0].scrollHeight;
   const scope = document.querySelector('main,[class*="chat-scroll"],[class*="hatch-chat-scroll"]') || document.body;
-  const bs = [...scope.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]')]
+  const all = [...scope.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]')];
+  const agents = all.filter((b) => /hatch-agent-bubble-bg/.test(b.className || ''));
+  const nonEmpty = agents.filter((b) => ((b.innerText || '').trim().length) > 0);
+  let lastUser = -1;
+  all.forEach((b, i) => {
+    if (/chat-user-bubble/.test(b.className || '')) lastUser = i;
+  });
+  const after = all.slice(lastUser + 1)
     .filter((b) => /hatch-agent-bubble-bg/.test(b.className || ''));
-  const nonEmpty = bs.filter((b) => ((b.innerText || '').trim().length) > 0);
-  const last = nonEmpty[nonEmpty.length - 1];
+  const afterNonEmpty = after.filter((b) => ((b.innerText || '').trim().length) > 0);
+  const lastAfter = afterNonEmpty[afterNonEmpty.length - 1];
   const stop = !!(document.querySelector('[data-testid="hatch-composer-stop-button"]')
     || document.querySelector('button[aria-label*="Stop" i]')
     || document.querySelector('button[aria-label*="停止"]'));
-  const users = [...document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]')]
-    .filter((b) => /chat-user-bubble/.test(b.className || '')).length;
+  const users = all.filter((b) => /chat-user-bubble/.test(b.className || '')).length;
+  const lastUserBubble = all.filter((b) => /chat-user-bubble/.test(b.className || '')).pop();
   return JSON.stringify({
     cnt: nonEmpty.length,
-    txt: last ? (last.innerText || '').trim() : '',
+    txt: nonEmpty.length ? (nonEmpty[nonEmpty.length - 1].innerText || '').trim() : '',
+    after_cnt: afterNonEmpty.length,
+    after_txt: lastAfter ? (lastAfter.innerText || '').trim() : '',
     stop,
     users,
+    last_user_txt: lastUserBubble ? (lastUserBubble.innerText || '').trim() : '',
   });
 }"""
 
@@ -773,13 +783,15 @@ class PlaywrightClient:
         self._worker = _PlaywrightWorker()
         self._contexts: dict[str, dict[str, Any]] = {}
         self._active_ctx = None
+        self._active_thread_url: str | None = None
         self.last_result: dict[str, Any] | None = None
 
     # ---------------- API pública ----------------
-    def complete(self, account: dict[str, Any], prompt: str) -> dict[str, Any]:
+    def complete(self, account: dict[str, Any], prompt: str,
+                 thread_url: str | None = None) -> dict[str, Any]:
         sealed = self._sealed_for(account)
         return self._worker.submit(
-            self._complete_sync, account, sealed, prompt, timeout=300,
+            self._complete_sync, account, sealed, prompt, thread_url, timeout=300,
         )
 
     def probe(self, account: dict[str, Any], sealed: dict[str, Any]) -> dict[str, Any]:
@@ -828,17 +840,32 @@ class PlaywrightClient:
                 pass
         self._active_ctx = None
 
-    def _ensure_page(self, account: dict[str, Any], sealed: dict[str, Any]):
+    def _ensure_page(self, account: dict[str, Any], sealed: dict[str, Any],
+                     thread_url: str | None = None):
         browser = self._worker._browser
         aid = account["id"]
         fp = self._fingerprint(sealed)
+        target = thread_url or THREAD_URL
+        self._active_thread_url = None
+
+        def mark(page) -> str:
+            url = page.url or ""
+            if "/thread/" in url and not url.rstrip("/").endswith("/thread/new"):
+                self._active_thread_url = url
+            return self._active_thread_url or ""
+
         entry = self._contexts.get(aid)
         if entry and entry.get("fingerprint") == fp:
             try:
-                if self._wait_ready(entry["page"], timeout=6):
+                page = entry["page"]
+                if page.url != target:
+                    page.goto(target, wait_until="domcontentloaded", timeout=60000)
+                if self._wait_ready(page, timeout=12 if thread_url else 45):
+                    self._wait_thread_loaded(page, thread_url)
                     entry["last_used"] = time.time()
                     self._active_ctx = entry["ctx"]
-                    return entry["page"]
+                    mark(page)
+                    return page
             except Exception:  # noqa: BLE001
                 pass
         self._close_ctx(aid)
@@ -862,7 +889,7 @@ class PlaywrightClient:
             if oldest != aid:
                 self._close_ctx(oldest)
                 self._active_ctx = ctx
-        page.goto(THREAD_URL, wait_until="domcontentloaded", timeout=60000)
+        page.goto(target, wait_until="domcontentloaded", timeout=60000)
         if not self._wait_ready(page, timeout=45):
             body = ""
             try:
@@ -873,6 +900,13 @@ class PlaywrightClient:
             if any(x in body for x in ("log in", "sign in", "create an account", "登录")):
                 raise MuseAuthError("muse.ai deslogou a conta; reimporte os cookies")
             raise RuntimeError("muse.ai não carregou o composer (timeout)")
+        if thread_url:
+            page.wait_for_timeout(500)
+            if page.url.rstrip("/").endswith("/thread/new"):
+                self._close_ctx(aid)
+                raise RuntimeError("a thread do muse.ai não está mais disponível")
+            self._wait_thread_loaded(page, thread_url)
+        mark(page)
         return page
 
     def _wait_ready(self, page, timeout: float = 30.0) -> bool:
@@ -886,15 +920,31 @@ class PlaywrightClient:
             time.sleep(0.15)
         return False
 
-    def _reset_for_chat(self, page) -> None:
-        try:
-            needs_nav = page.evaluate(_RESET_JS, True)
-        except Exception:  # noqa: BLE001
-            needs_nav = True
-        if not needs_nav:
+    def _wait_thread_loaded(self, page, thread_url: str | None, timeout: float = 30.0) -> None:
+        if not thread_url:
             return
-        page.goto(THREAD_URL, wait_until="domcontentloaded", timeout=60000)
-        self._wait_ready(page, timeout=45)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                count = int(page.evaluate(
+                    "() => document.querySelectorAll('.hatch-chat-groupable-bubble').length"
+                ) or 0)
+                if count > 0:
+                    return
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(0.25)
+        raise RuntimeError("a thread do muse.ai não carregou o histórico")
+
+    def _reset_for_chat(self, page, keep_thread: bool = True) -> None:
+        # Fecha diálogos/limpa o composer. A navegação para a thread certa já
+        # foi feita em _ensure_page; não navegar de novo evita criar thread nova.
+        try:
+            page.evaluate(_RESET_JS, True)
+        except Exception:  # noqa: BLE001
+            pass
+        if keep_thread:
+            return
 
     def _poll(self, page) -> dict[str, Any]:
         try:
@@ -903,7 +953,20 @@ class PlaywrightClient:
         except Exception:  # noqa: BLE001
             return {}
 
-    def _send(self, page, prompt: str) -> None:
+    def _wait_idle(self, page, timeout: float = 30.0) -> bool:
+        """Espera o botão Stop sumir antes de mandar outra mensagem na thread."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                data = self._poll(page)
+                if not data.get("stop"):
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(0.3)
+        return False
+
+    def _send(self, page, prompt: str, base_users: int = 0) -> None:
         state = page.evaluate(_SET_INPUT_JS, prompt)
         if state != "set":
             raise RuntimeError(f"não consegui preencher o composer ({state})")
@@ -917,17 +980,26 @@ class PlaywrightClient:
             time.sleep(0.1)
         if not clicked:
             page.keyboard.press("Enter")
-        # confirma que a mensagem saiu: textarea esvaziou ou bolha do usuário apareceu
-        deadline = time.time() + 10
+        # Confirma que a mensagem saiu: o textarea esvaziou E uma nova bolha
+        # do usuário apareceu com o texto do prompt. Em thread existente,
+        # users > 0 sozinho não prova e uma bolha otimista pode desaparecer.
+        signature = " ".join(prompt.split())[:40]
+        deadline = time.time() + 20
         while time.time() < deadline:
             time.sleep(0.25)
             try:
                 empty = page.evaluate(
                     "() => !((document.querySelector('textarea')||{}).value || '').trim()"
                 )
-                users = self._poll(page).get("users", 0)
-                if empty or users > 0:
-                    return
+                data = self._poll(page)
+                users = int(data.get("users") or 0)
+                last_user = " ".join((data.get("last_user_txt") or "").split())
+                if empty and users > base_users and signature in last_user:
+                    time.sleep(0.5)
+                    again = self._poll(page)
+                    last_again = " ".join((again.get("last_user_txt") or "").split())
+                    if int(again.get("users") or 0) > base_users and signature in last_again:
+                        return
             except Exception:  # noqa: BLE001
                 pass
         raise RuntimeError("o muse.ai não aceitou a mensagem (envio não confirmado)")
@@ -953,14 +1025,18 @@ class PlaywrightClient:
 
     def _complete_sync(
         self, account: dict[str, Any], sealed: dict[str, Any], prompt: str,
+        thread_url: str | None = None,
     ) -> dict[str, Any]:
-        return self._stream_sync(account, sealed, prompt, lambda _delta: None)
+        return self._stream_sync(account, sealed, prompt, lambda _delta: None, thread_url)
 
-    def stream(self, account: dict[str, Any], prompt: str):
+    def stream(self, account: dict[str, Any], prompt: str,
+               thread_url: str | None = None):
         """Generator que devolve deltas reais conforme o muse.ai escreve."""
         sealed = self._sealed_for(account)
         q: queue.Queue = queue.Queue()
-        box = self._worker.start_job(self._stream_sync, account, sealed, prompt, q.put)
+        box = self._worker.start_job(
+            self._stream_sync, account, sealed, prompt, q.put, thread_url,
+        )
         while True:
             try:
                 item = q.get(timeout=0.1)
@@ -984,16 +1060,17 @@ class PlaywrightClient:
         sealed: dict[str, Any],
         prompt: str,
         emit,
+        thread_url: str | None = None,
     ) -> dict[str, Any]:
         try:
-            page = self._ensure_page(account, sealed)
-            self._reset_for_chat(page)
+            page = self._ensure_page(account, sealed, thread_url=thread_url)
+            self._reset_for_chat(page, keep_thread=True)
+            if not self._wait_idle(page, timeout=30):
+                raise RuntimeError("thread ainda está gerando; tente de novo em instantes")
             base = self._poll(page)
             base_users = int(base.get("users") or 0)
-            base_agents = int(base.get("cnt") or 0)
-            base_text = (base.get("txt") or "").strip()
 
-            self._send(page, prompt)
+            self._send(page, prompt, base_users)
 
             deadline = time.time() + 180
             last_text = ""
@@ -1004,12 +1081,8 @@ class PlaywrightClient:
                 data = self._poll(page)
                 if not got_user and int(data.get("users") or 0) > base_users:
                     got_user = True
-                text = (data.get("txt") or "").strip()
-                is_new = (
-                    int(data.get("cnt") or 0) > base_agents
-                    or (text and text != base_text)
-                )
-                if got_user and text and is_new:
+                text = (data.get("after_txt") or "").strip()
+                if got_user and text:
                     if text != last_text:
                         delta = text[len(last_text):] if text.startswith(last_text) else text
                         if delta:
@@ -1018,12 +1091,18 @@ class PlaywrightClient:
                         stable_since = time.time()
                     elif stable_since is not None:
                         idle = time.time() - stable_since
-                        # Stop visível = ainda gerando; sem Stop, 3s de silêncio encerram.
-                        if (not data.get("stop") and idle > 3.0) or idle > 8.0:
+                        # Só encerra quando o Stop sumiu. Stop visível = ainda gerando.
+                        if not data.get("stop") and idle > 3.0:
+                            break
+                        if idle > 30.0:
                             break
             if not last_text:
                 raise RuntimeError("muse.ai não retornou resposta (timeout ou sessão inválida)")
 
+            try:
+                self._active_thread_url = page.url
+            except Exception:  # noqa: BLE001
+                pass
             cookies, expires = self._read_cookies()
             return {
                 "text": last_text,
@@ -1035,6 +1114,8 @@ class PlaywrightClient:
                 },
                 "cookies": cookies,
                 "cookies_exp": expires,
+                "thread_url": self._active_thread_url or page.url,
+                "title": page.title(),
             }
         finally:
             try:

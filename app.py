@@ -18,6 +18,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import subprocess
 import threading
@@ -49,9 +50,10 @@ from pix import (
     qr_png,
     qr_svg,
 )
+from threads import ThreadStore
 from vault import CookieVault
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 MODE = os.environ.get("MUSE_ROUTER_MODE", "mock").strip().lower()
 KEEPALIVE_INTERVAL = int(os.environ.get("MUSE_ROUTER_KEEPALIVE_SECONDS", "900"))
 
@@ -136,6 +138,7 @@ API_KEY = _load_api_key()
 ADMIN_PASSWORD = _load_admin_password()
 ADMIN_SECRET = _load_admin_secret()
 KEY_STORE = ApiKeyStore(DATA_DIR / "api_keys.json")
+THREAD_STORE = ThreadStore(DATA_DIR / "threads.json")
 
 vault = CookieVault()
 client = get_client(MODE)
@@ -503,6 +506,10 @@ class ChatRequest(BaseModel):
     max_tokens: int | None = None
     user: str | None = None
     account_id: str | None = None
+    session_id: str | None = None
+    conversation_id: str | None = None
+    thread_id: str | None = None
+    metadata: dict[str, Any] | None = None
 
 
 class ResponsesRequest(BaseModel):
@@ -512,6 +519,11 @@ class ResponsesRequest(BaseModel):
     stream: bool = False
     max_output_tokens: int | None = None
     account_id: str | None = None
+    session_id: str | None = None
+    conversation_id: str | None = None
+    thread_id: str | None = None
+    metadata: dict[str, Any] | None = None
+    previous_response_id: str | None = None
 
 
 class AnthropicRequest(BaseModel):
@@ -521,6 +533,9 @@ class AnthropicRequest(BaseModel):
     system: Any = None
     stream: bool = False
     account_id: str | None = None
+    metadata: dict[str, Any] | None = None
+    session_id: str | None = None
+    conversation_id: str | None = None
 
 
 class ImageRequest(BaseModel):
@@ -618,6 +633,205 @@ def prompt_from(messages: list[ChatMessage]) -> str:
     return "\n\n".join(parts).strip()
 
 
+SESSION_HEADERS = (
+    "x-muse-session",
+    "x-session-id",
+    "x-conversation-id",
+    "x-thread-id",
+    "x-client-session-id",
+    "x-chat-id",
+)
+
+
+def _hash_text(text: str) -> str:
+    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
+
+
+def _clean_session(value: Any) -> str:
+    return re.sub(r"[^\w.:@+-]", "_", str(value or "").strip())[:200]
+
+
+def _user_turns(messages: list[ChatMessage]) -> list[str]:
+    return [
+        _content_text(m.content).strip()
+        for m in messages
+        if (m.role or "").strip().lower() == "user"
+        and _content_text(m.content).strip()
+    ]
+
+
+def _session_from(request: Request, req: Any, messages: list[ChatMessage]) -> dict[str, Any]:
+    """ID de sessão universal: header, campo padrão ou fallback pelo conteúdo."""
+    for header in SESSION_HEADERS:
+        value = request.headers.get(header)
+        if value:
+            return {"id": _clean_session(value), "explicit": True, "source": header}
+    for attr in ("session_id", "conversation_id", "thread_id"):
+        value = getattr(req, attr, None)
+        if value:
+            return {"id": _clean_session(value), "explicit": True, "source": attr}
+    metadata = getattr(req, "metadata", None)
+    if isinstance(metadata, dict):
+        for name in ("session_id", "conversation_id", "thread_id"):
+            if metadata.get(name):
+                return {
+                    "id": _clean_session(metadata[name]),
+                    "explicit": True,
+                    "source": f"metadata.{name}",
+                }
+
+    turns = _user_turns(messages)
+    system = "\n\n".join(
+        _content_text(m.content).strip()
+        for m in messages
+        if (m.role or "").strip().lower() in ("system", "developer")
+        and _content_text(m.content).strip()
+    )
+    user_id = getattr(req, "user", None)
+    if not user_id and isinstance(metadata, dict):
+        user_id = metadata.get("user_id")
+    first = turns[0] if turns else prompt_from(messages)
+    fingerprint = _hash_text(system + "\n--\n" + first + "\n--\n" + str(user_id or ""))[:24]
+    sid = f"auto:{fingerprint}"
+    if user_id:
+        sid = f"user:{_clean_session(user_id)}:{fingerprint}"
+    return {"id": sid, "explicit": False, "source": "auto"}
+
+
+def _key_id(scope: dict[str, Any]) -> str:
+    return "master" if scope.get("master") else str(scope.get("id") or "master")
+
+
+def _thread_for(key_id: str, session: dict[str, Any],
+                allowed: set[str] | None) -> dict[str, Any] | None:
+    record = THREAD_STORE.get(key_id, session["id"])
+    if not record or not record.get("thread_url"):
+        return None
+    account_id = record.get("account_id")
+    if allowed and account_id not in allowed:
+        return None
+    account = vault.get_account(account_id)
+    if not account or not account.get("enabled", True):
+        return None
+    return record
+
+
+def _prompt_for_thread(
+    messages: list[ChatMessage],
+    record: dict[str, Any] | None,
+    session: dict[str, Any],
+) -> tuple[str, list[str], str, bool]:
+    """Decide se envia o histórico completo (thread nova) ou só o novo turno."""
+    full_prompt = prompt_from(messages)
+    turns = _user_turns(messages)
+    first_hash = _hash_text(turns[0]) if turns else _hash_text(full_prompt)
+    if not record or not record.get("thread_url"):
+        return full_prompt, turns, first_hash, False
+
+    count = int(record.get("user_count") or 0)
+    same_first = first_hash == (record.get("first_user_hash") or "")
+    if session.get("explicit"):
+        if len(turns) > count:
+            text = "\n\n".join(turns[count:])
+        elif turns:
+            text = turns[-1]
+        else:
+            text = full_prompt
+        return text, turns, first_hash, True
+
+    if same_first and len(turns) >= count:
+        if len(turns) > count:
+            text = "\n\n".join(turns[count:])
+        elif turns:
+            text = turns[-1]
+        else:
+            text = full_prompt
+        return text, turns, first_hash, True
+    return full_prompt, turns, first_hash, False
+
+
+def _record_thread(
+    key_id: str,
+    session: dict[str, Any],
+    account_id: str,
+    result: dict[str, Any],
+    turns: list[str],
+    first_hash: str,
+    user_count: int | None = None,
+) -> None:
+    url = result.get("thread_url") or ""
+    if "/thread/" not in url or url.rstrip("/").endswith("/thread/new"):
+        return
+    THREAD_STORE.save(
+        key_id,
+        session["id"],
+        account_id,
+        url,
+        user_count if user_count is not None else len(turns),
+        first_hash,
+        result.get("title") or "",
+    )
+
+
+def _next_thread_state(
+    record: dict[str, Any] | None,
+    session: dict[str, Any],
+    turns: list[str],
+    first_hash: str,
+    same_thread: bool,
+) -> tuple[int, str]:
+    if record and same_thread:
+        stored = int(record.get("user_count") or 0)
+        if session.get("explicit") and len(turns) <= stored:
+            count = stored + len(turns)
+        else:
+            count = max(stored, len(turns))
+        return count, (record.get("first_user_hash") or first_hash)
+    return len(turns), first_hash
+
+
+def _session_headers(session: dict[str, Any], account_id: str,
+                     thread_url: str | None = None) -> dict[str, str]:
+    headers = {
+        "X-Muse-Session": session["id"],
+        "X-Muse-Account": account_id,
+    }
+    if thread_url:
+        headers["X-Muse-Thread"] = thread_url
+    return headers
+
+
+def _run_session(fn, account_id: str | None = None,
+                 allowed: set[str] | None = None):
+    tried: set[str] = set()
+    last: Exception | None = None
+    for _ in range(1 if account_id else 2):
+        try:
+            acc = _acquire(account_id if not tried else None, exclude=tried, allowed=allowed)
+        except AccountAuthError as exc:
+            tried.add(exc.account_id)
+            last = exc
+            continue
+        tried.add(acc["id"])
+        try:
+            result = fn(acc)
+            vault.mark(acc["id"], True, "")
+            _persist_result_cookies(acc["id"], result)
+            vault.touch(acc)
+            return result, acc
+        except MuseAuthError as exc:
+            vault.mark(acc["id"], False, str(exc)[:300])
+            last = exc
+        except Exception as exc:  # noqa: BLE001
+            vault.mark(acc["id"], True, f"erro: {str(exc)[:200]}")
+            last = exc
+        finally:
+            POOL.release(acc["id"])
+    if last is not None:
+        raise last
+    raise HTTPException(status_code=409, detail="no_muse_account_available")
+
+
 def _renew_account(account: dict[str, Any], force: bool = False) -> dict[str, Any]:
     """Renova a sessão via /api/session e persiste cookies rotacionados.
 
@@ -695,6 +909,7 @@ def list_accounts() -> dict[str, Any]:
 def delete_account(account_id: str) -> dict[str, Any]:
     if not vault.delete_account(account_id):
         raise HTTPException(status_code=404, detail="account_not_found")
+    THREAD_STORE.delete_for_account(account_id)
     return {"ok": True}
 
 
@@ -821,21 +1036,31 @@ def models() -> dict[str, Any]:
 
 
 @app.post("/v1/chat/completions", dependencies=[Depends(require_key)])
-def chat_completions(req: ChatRequest, request: Request):
-    prompt = prompt_from(req.messages)
-    if not prompt:
-        raise HTTPException(status_code=400, detail="empty_prompt")
-
+def chat_completions(req: ChatRequest, request: Request, response: Response):
+    if not req.messages:
+        raise HTTPException(status_code=400, detail="messages_empty")
     scope = _scope(request)
     _check_model(scope, "muse-spark")
     allowed = _allowed_accounts(scope)
+    key_id = _key_id(scope)
+    session = _session_from(request, req, req.messages)
+    record = _thread_for(key_id, session, allowed)
+    prompt, turns, first_hash, same_thread = _prompt_for_thread(req.messages, record, session)
+    if not prompt.strip():
+        raise HTTPException(status_code=400, detail="empty_prompt")
+    record_account = record["account_id"] if record and same_thread else None
+    thread_url = record["thread_url"] if record and same_thread else None
+    pin_allowed = {record_account} if record_account else allowed
+    next_count, next_first = _next_thread_state(record, session, turns, first_hash, same_thread)
     model = "muse-spark"
     cid = "chatcmpl-" + uuid.uuid4().hex[:24]
     created = int(time.time())
 
     if req.stream:
         try:
-            account = _acquire_working(req.account_id, allowed=allowed)
+            account = _acquire_working(
+                record_account or req.account_id, allowed=pin_allowed,
+            )
         except MuseAuthError as e:
             raise HTTPException(status_code=401, detail=str(e))
 
@@ -846,15 +1071,18 @@ def chat_completions(req: ChatRequest, request: Request):
                     "model": model,
                     "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
                 })
-                for delta in client.stream(account, prompt):
+                for delta in client.stream(account, prompt, thread_url=thread_url):
                     yield _sse({
                         "id": cid, "object": "chat.completion.chunk", "created": created,
                         "model": model,
                         "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}],
                     })
-                result = getattr(client, "last_result", None)
-                if result:
-                    _persist_result_cookies(account["id"], result)
+                result = getattr(client, "last_result", None) or {}
+                _record_thread(
+                    key_id, session, account["id"], result, turns, next_first,
+                    user_count=next_count,
+                )
+                _persist_result_cookies(account["id"], result)
                 vault.mark(account["id"], True, "")
                 vault.touch(account)
                 yield _sse({
@@ -870,13 +1098,19 @@ def chat_completions(req: ChatRequest, request: Request):
             finally:
                 POOL.release(account["id"])
 
-        return StreamingResponse(
-            generate(), media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        )
+        headers = {
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            **_session_headers(session, account["id"], thread_url),
+        }
+        return StreamingResponse(generate(), media_type="text/event-stream", headers=headers)
 
     try:
-        result = _run_with_failover(lambda a: client.complete(a, prompt), req.account_id, allowed=allowed)
+        result, account = _run_session(
+            lambda a: client.complete(a, prompt, thread_url=thread_url),
+            account_id=record_account,
+            allowed=pin_allowed,
+        )
     except MuseAuthError as e:
         raise HTTPException(status_code=401, detail=str(e))
     except HTTPException:
@@ -884,6 +1118,11 @@ def chat_completions(req: ChatRequest, request: Request):
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=502, detail="muse_client_error: " + str(e))
 
+    _record_thread(
+        key_id, session, account["id"], result, turns, next_first,
+        user_count=next_count,
+    )
+    response.headers.update(_session_headers(session, account["id"], result.get("thread_url")))
     text = result.get("text", "")
     usage = result.get("usage") or {
         "prompt_tokens": max(1, len(prompt.split())),
@@ -906,7 +1145,7 @@ def chat_completions(req: ChatRequest, request: Request):
     }
 
 
-def _responses_prompt(req: ResponsesRequest) -> str:
+def _responses_messages(req: ResponsesRequest) -> list[ChatMessage]:
     messages: list[ChatMessage] = []
     if req.instructions:
         messages.append(ChatMessage(role="system", content=req.instructions))
@@ -929,10 +1168,14 @@ def _responses_prompt(req: ResponsesRequest) -> str:
                     role="user",
                     content="Resultado da ferramenta:\n" + str(item.get("output") or ""),
                 ))
-    return prompt_from(messages)
+    return messages
 
 
-def _anthropic_prompt(req: AnthropicRequest) -> str:
+def _responses_prompt(req: ResponsesRequest) -> str:
+    return prompt_from(_responses_messages(req))
+
+
+def _anthropic_messages(req: AnthropicRequest) -> list[ChatMessage]:
     messages: list[ChatMessage] = []
     system = req.system
     if isinstance(system, list):
@@ -946,17 +1189,21 @@ def _anthropic_prompt(req: AnthropicRequest) -> str:
         role = str(m.get("role") or "user")
         content = m.get("content")
         if isinstance(content, list):
-            texts = []
+            parts = []
             for block in content:
                 if not isinstance(block, dict):
                     continue
                 if block.get("type") in (None, "text"):
-                    texts.append(str(block.get("text") or ""))
+                    parts.append(str(block.get("text") or ""))
                 elif block.get("type") == "tool_result":
-                    texts.append("Resultado da ferramenta:\n" + str(block.get("content") or ""))
-            content = "\n".join(texts)
+                    parts.append("Resultado da ferramenta:\n" + str(block.get("content") or ""))
+            content = "\n".join(parts)
         messages.append(ChatMessage(role=role, content=content))
-    return prompt_from(messages)
+    return messages
+
+
+def _anthropic_prompt(req: AnthropicRequest) -> str:
+    return prompt_from(_anthropic_messages(req))
 
 
 def _responses_object(cid: str, model: str, text: str, usage: dict[str, int]) -> dict[str, Any]:
@@ -982,19 +1229,39 @@ def _responses_object(cid: str, model: str, text: str, usage: dict[str, int]) ->
 
 
 @app.post("/v1/responses", dependencies=[Depends(require_key)])
-def responses_api(req: ResponsesRequest, request: Request):
-    prompt = _responses_prompt(req)
-    if not prompt:
+def responses_api(req: ResponsesRequest, request: Request, response: Response):
+    messages = _responses_messages(req)
+    if not messages:
         raise HTTPException(status_code=400, detail="input_empty")
     scope = _scope(request)
     _check_model(scope, "muse-spark")
     allowed = _allowed_accounts(scope)
+    key_id = _key_id(scope)
+    session = _session_from(request, req, messages)
+    if req.previous_response_id and not session.get("explicit"):
+        mapped = THREAD_STORE.session_for_response(req.previous_response_id, key_id)
+        if mapped:
+            session = {
+                "id": mapped,
+                "explicit": True,
+                "source": "previous_response_id",
+            }
+    record = _thread_for(key_id, session, allowed)
+    prompt, turns, first_hash, same_thread = _prompt_for_thread(messages, record, session)
+    if not prompt.strip():
+        raise HTTPException(status_code=400, detail="input_empty")
+    record_account = record["account_id"] if record and same_thread else None
+    thread_url = record["thread_url"] if record and same_thread else None
+    pin_allowed = {record_account} if record_account else allowed
+    next_count, next_first = _next_thread_state(record, session, turns, first_hash, same_thread)
     model = "muse-spark"
     cid = "resp_" + uuid.uuid4().hex[:24]
 
     if req.stream:
         try:
-            account = _acquire_working(req.account_id, allowed=allowed)
+            account = _acquire_working(
+                record_account or req.account_id, allowed=pin_allowed,
+            )
         except MuseAuthError as e:
             raise HTTPException(status_code=401, detail=str(e))
 
@@ -1015,13 +1282,18 @@ def responses_api(req: ResponsesRequest, request: Request):
                      "output_index": 0, "content_index": 0,
                      "part": {"type": "output_text", "text": "", "annotations": []}},
                     ensure_ascii=False) + "\n\n"
-                for delta in client.stream(account, prompt):
+                for delta in client.stream(account, prompt, thread_url=thread_url):
                     text += delta
                     yield "event: response.output_text.delta\ndata: " + json.dumps(
                         {"type": "response.output_text.delta", "item_id": item_id,
                          "output_index": 0, "content_index": 0, "delta": delta},
                         ensure_ascii=False) + "\n\n"
                 result = getattr(client, "last_result", None) or {}
+                _record_thread(
+                    key_id, session, account["id"], result, turns, next_first,
+                    user_count=next_count,
+                )
+                THREAD_STORE.remember_response(cid, key_id, session["id"])
                 _persist_result_cookies(account["id"], result)
                 vault.mark(account["id"], True, "")
                 vault.touch(account)
@@ -1045,17 +1317,31 @@ def responses_api(req: ResponsesRequest, request: Request):
             finally:
                 POOL.release(account["id"])
 
-        return StreamingResponse(generate(), media_type="text/event-stream",
-                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+        headers = {
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            **_session_headers(session, account["id"], thread_url),
+        }
+        return StreamingResponse(generate(), media_type="text/event-stream", headers=headers)
 
     try:
-        result = _run_with_failover(lambda a: client.complete(a, prompt), req.account_id, allowed=allowed)
+        result, account = _run_session(
+            lambda a: client.complete(a, prompt, thread_url=thread_url),
+            account_id=record_account,
+            allowed=pin_allowed,
+        )
     except MuseAuthError as e:
         raise HTTPException(status_code=401, detail=str(e))
     except HTTPException:
         raise
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=502, detail="muse_client_error: " + str(e))
+    _record_thread(
+        key_id, session, account["id"], result, turns, next_first,
+        user_count=next_count,
+    )
+    THREAD_STORE.remember_response(cid, key_id, session["id"])
+    response.headers.update(_session_headers(session, account["id"], result.get("thread_url")))
     text = result.get("text", "")
     usage = result.get("usage") or {}
     return _responses_object(cid, model, text, {
@@ -1066,19 +1352,31 @@ def responses_api(req: ResponsesRequest, request: Request):
 
 
 @app.post("/v1/messages", dependencies=[Depends(require_anthropic_key)])
-def anthropic_messages(req: AnthropicRequest, request: Request):
-    prompt = _anthropic_prompt(req)
-    if not prompt:
+def anthropic_messages(req: AnthropicRequest, request: Request, response: Response):
+    messages = _anthropic_messages(req)
+    if not messages:
         raise HTTPException(status_code=400, detail="messages_empty")
     scope = _scope(request)
     _check_model(scope, "muse-spark")
     allowed = _allowed_accounts(scope)
+    key_id = _key_id(scope)
+    session = _session_from(request, req, messages)
+    record = _thread_for(key_id, session, allowed)
+    prompt, turns, first_hash, same_thread = _prompt_for_thread(messages, record, session)
+    if not prompt.strip():
+        raise HTTPException(status_code=400, detail="messages_empty")
+    record_account = record["account_id"] if record and same_thread else None
+    thread_url = record["thread_url"] if record and same_thread else None
+    pin_allowed = {record_account} if record_account else allowed
+    next_count, next_first = _next_thread_state(record, session, turns, first_hash, same_thread)
     model = "muse-spark"
     cid = "msg_" + uuid.uuid4().hex[:24]
 
     if req.stream:
         try:
-            account = _acquire_working(req.account_id, allowed=allowed)
+            account = _acquire_working(
+                record_account or req.account_id, allowed=pin_allowed,
+            )
         except MuseAuthError as e:
             raise HTTPException(status_code=401, detail=str(e))
 
@@ -1096,13 +1394,17 @@ def anthropic_messages(req: AnthropicRequest, request: Request):
                     "type": "content_block_start", "index": 0,
                     "content_block": {"type": "text", "text": ""},
                 }, ensure_ascii=False) + "\n\n"
-                for delta in client.stream(account, prompt):
+                for delta in client.stream(account, prompt, thread_url=thread_url):
                     text += delta
                     yield "event: content_block_delta\ndata: " + json.dumps({
                         "type": "content_block_delta", "index": 0,
                         "delta": {"type": "text_delta", "text": delta},
                     }, ensure_ascii=False) + "\n\n"
                 result = getattr(client, "last_result", None) or {}
+                _record_thread(
+                    key_id, session, account["id"], result, turns, next_first,
+                    user_count=next_count,
+                )
                 _persist_result_cookies(account["id"], result)
                 vault.mark(account["id"], True, "")
                 vault.touch(account)
@@ -1124,17 +1426,30 @@ def anthropic_messages(req: AnthropicRequest, request: Request):
             finally:
                 POOL.release(account["id"])
 
-        return StreamingResponse(generate(), media_type="text/event-stream",
-                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+        headers = {
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            **_session_headers(session, account["id"], thread_url),
+        }
+        return StreamingResponse(generate(), media_type="text/event-stream", headers=headers)
 
     try:
-        result = _run_with_failover(lambda a: client.complete(a, prompt), req.account_id, allowed=allowed)
+        result, account = _run_session(
+            lambda a: client.complete(a, prompt, thread_url=thread_url),
+            account_id=record_account,
+            allowed=pin_allowed,
+        )
     except MuseAuthError as e:
         raise HTTPException(status_code=401, detail=str(e))
     except HTTPException:
         raise
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=502, detail="muse_client_error: " + str(e))
+    _record_thread(
+        key_id, session, account["id"], result, turns, next_first,
+        user_count=next_count,
+    )
+    response.headers.update(_session_headers(session, account["id"], result.get("thread_url")))
     text = result.get("text", "")
     usage = result.get("usage") or {}
     return {
@@ -1772,6 +2087,7 @@ def admin_key_rotate(key_id: str) -> dict[str, Any]:
 def admin_key_delete(key_id: str) -> dict[str, Any]:
     if not KEY_STORE.delete(key_id):
         raise HTTPException(status_code=404, detail="key_not_found")
+    THREAD_STORE.delete_for_key(key_id)
     _audit("api_key_delete", key_id)
     return {"ok": True}
 
@@ -1803,6 +2119,7 @@ def admin_status() -> dict[str, Any]:
         "tasks": tasks,
         "media": media,
         "keys_count": len(KEY_STORE.list()),
+        "threads_count": THREAD_STORE.count(),
         "security": {
             "api_key_enabled": bool(API_KEY),
             "admin_password_file": "data/admin_password.txt",

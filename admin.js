@@ -260,6 +260,9 @@ function render() {
   $('#modePill').className = 'pill tiny ' + (status.mode === 'playwright' ? 'ok' : 'warn');
   $('#heroAccounts').textContent = active;
   $('#heroAccountsLabel').textContent = active === 1 ? 'conta' : 'contas';
+  $('#threadsCount').textContent = (status.threads_count || 0) === 1
+    ? '1 thread'
+    : (status.threads_count || 0) + ' threads';
   $('#statAccounts').textContent = active;
   $('#statAccountsHint').textContent = accounts.length + ' no total';
   $('#statQuota').textContent = quota && quota.weekly_used_pct != null ? quota.weekly_used_pct + '%' : '—';

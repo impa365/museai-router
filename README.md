@@ -43,6 +43,7 @@ museai-router/
 | Streaming real (deltas do DOM) | ✅ chat, responses e messages |
 | Multi-conta + failover + proxy por conta | ✅ |
 | API keys por conta/modelo (escopo estrito) | ✅ |
+| Sessões → threads do muse.ai (universal) | ✅ |
 | Painel admin | ✅ `/admin` com login, CSRF e auditoria |
 | API key gerenciável + CORS restrito | ✅ |
 | Doação PIX (QR + copia e cola) | ✅ `/donate` |
@@ -320,6 +321,67 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 Também aceita `x-api-key: sk-muse-...`.
 
 A chave **master** (Painel → Segurança ou `MUSE_ROUTER_API_KEY`) continua existindo para administração e para a extensão importar cookies. Keys comuns não acessam `/admin/*` nem importam contas.
+
+## Sessões, threads e contexto
+
+O router mapeia **cada sessão do cliente** para um **thread próprio no muse.ai** (`/thread/<uuid>`), preso a uma conta. A conversa continua mesmo com o router reiniciando, porque o vínculo fica em `data/threads.json`.
+
+### Como o cliente manda a sessão (qualquer cliente)
+
+Em ordem de prioridade:
+
+1. **Header** (melhor opção, funciona em qualquer HTTP/SDK):
+   `X-Muse-Session`, `X-Session-Id`, `X-Conversation-Id`, `X-Thread-Id`, `X-Client-Session-Id` ou `X-Chat-Id`.
+2. **Campo padrão**:
+   - Chat Completions: `user` (o router combina com o primeiro prompt).
+   - Responses/Anthropic: `metadata.session_id`, `metadata.conversation_id`, `metadata.thread_id`.
+   - Responses API: `previous_response_id` (o router lembra a sessão daquela resposta).
+3. **Fallback automático**: hash do system prompt + primeira mensagem do usuário (+ `user`, se houver). Funciona para qualquer cliente que manda o **histórico completo** a cada turno — OpenCode, SDKs OpenAI, LangChain, Cline etc. Não precisa de integração específica.
+
+A resposta devolve:
+
+- `X-Muse-Session` — ID de sessão usado (reaproveite nos próximos requests);
+- `X-Muse-Thread` — URL do thread no muse.ai;
+- `X-Muse-Account` — conta usada.
+
+### Comportamento
+
+- Primeiro request da sessão: cria um thread novo e envia o histórico completo.
+- Requests seguintes: navega no mesmo thread e envia **somente o novo turno** (o contexto já está no muse.ai).
+- Cliente que manda só a mensagem nova (stateless): continua funcionando se repetir o `X-Muse-Session` retornado.
+- Se a primeira mensagem do usuário mudar (conversa nova) no fallback automático, o router cria outro thread.
+- Thread fica preso à conta e à API key. Se a conta sumir/desabilitar, retorna `409` em vez de vazar contexto para outra conta.
+
+### Exemplos
+
+**curl / qualquer HTTP:**
+
+```bash
+curl http://127.0.0.1:8787/v1/chat/completions \
+  -H "Authorization: Bearer sk-muse-..." \
+  -H "X-Muse-Session: conversa-123" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"muse-spark","messages":[{"role":"user","content":"Olá"}]}'
+```
+
+**OpenAI SDK (Python):**
+
+```python
+from openai import OpenAI
+client = OpenAI(
+    base_url="http://127.0.0.1:8787/v1",
+    api_key="sk-muse-...",
+    default_headers={"X-Muse-Session": "conversa-123"},
+)
+```
+
+**n8n:** use o nó HTTP Request com o header `X-Muse-Session` igual a `{{ $execution.id }}` (um thread por execução) ou `{{ $json.sessionId }}` (um thread por conversa). No nó OpenAI, use o campo **User** como fallback.
+
+**OpenCode / Cline / Codex:** não precisa configurar nada além da base URL e da key. Eles mandam o histórico completo, então o fallback automático separa cada chat. Se dois chats começarem com o mesmo prompt e system, use um header de sessão se o cliente permitir.
+
+**Anthropic:** `"metadata": {"user_id": "conversa-123"}` ou o header `X-Muse-Session`.
+
+**Responses API:** mande `previous_response_id` da resposta anterior; o router reabre o mesmo thread.
 
 ### Painel admin
 
