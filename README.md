@@ -17,7 +17,7 @@ API local no estilo OpenAI para o **muse.ai**, usando a sessão importada pela e
 >
 > **⚠️ ATENÇÃO:** projeto para usar **serviço pago de IA via sessão de navegador**. Não é uma API oficial. Use uma conta secundária e leia o aviso completo em [DISCLAIMER.md](DISCLAIMER.md).
 
-**Site do projeto:** [muse.impa365.com](https://muse.impa365.com) · [GitHub](https://github.com/impa365/museai-router)
+**Site do projeto:** [muserouter.impa365.com](https://muserouter.impa365.com) · [GitHub](https://github.com/impa365/museai-router)
 
 ```text
 Extensão (cookies HttpOnly) → POST /connect/muse/cookie → cofre criptografado
@@ -31,7 +31,7 @@ museai-router/
   app.py, muse_client.py, vault.py, admin.html
   requirements.txt
   extension/        # extensão Chrome "Muse Router Connector"
-  site/             # landing page estática (muse.impa365.com)
+  site/             # landing page estática (muserouter.impa365.com)
   deploy/           # script de publicação no servidor
   data/             # cofre, cookies e mídia gerada (NÃO versionado)
 ```
