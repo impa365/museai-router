@@ -1,0 +1,459 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- Copyright (C) 2026 Impa365 -->
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Muse Router — API OpenAI para o muse.ai</title>
+  <meta name="description" content="API local compatível com OpenAI para o muse.ai: chat, imagens, vídeos, multi-conta, API keys por projeto e painel. Open source, AGPL-3.0.">
+  <meta name="theme-color" content="#08090d">
+  <link rel="canonical" href="https://muse.impa365.com/">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Muse Router — API OpenAI para o muse.ai">
+  <meta property="og:description" content="Chat, imagens e vídeos com a sua sessão do muse.ai. Open source, multi-conta, API keys por projeto.">
+  <meta property="og:url" content="https://muse.impa365.com/">
+  <meta property="og:image" content="https://muse.impa365.com/assets/screenshots/dashboard.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" type="image/svg+xml" href="assets/logo.svg">
+  <script>document.documentElement.classList.add('js');</script>
+  <link rel="stylesheet" href="styles.css?v=20261210-2">
+</head>
+<body>
+  <header class="nav">
+    <div class="container nav-inner">
+      <a class="brand" href="#top" aria-label="Muse Router">
+        <img src="assets/logo.svg" alt="">
+        <span>Muse Router</span>
+      </a>
+      <nav class="nav-links" id="navLinks">
+        <a href="#features">Recursos</a>
+        <a href="#how">Como funciona</a>
+        <a href="#screenshots">Screenshots</a>
+        <a href="#api">API</a>
+        <a href="#faq">FAQ</a>
+      </nav>
+      <div class="nav-actions">
+        <a class="btn ghost small" href="https://github.com/impa365/museai-router" target="_blank" rel="noopener">GitHub</a>
+        <a class="btn primary small" href="#quickstart">Começar</a>
+      </div>
+      <button class="nav-toggle" id="navToggle" aria-label="Abrir menu" aria-expanded="false">
+        <span></span><span></span><span></span>
+      </button>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero" id="top">
+      <div class="hero-glow"></div>
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <span class="eyebrow"><i class="dot"></i> OPEN SOURCE · AGPL-3.0</span>
+          <h1>Sua API OpenAI para o <span class="grad">muse.ai</span>.</h1>
+          <p class="lead">Chat, imagens e vídeos com a sua própria sessão. Sem abrir abas, sem API oficial, com painel, multi-conta e API keys por projeto.</p>
+          <div class="hero-actions">
+            <a class="btn primary" href="#quickstart">Começar agora</a>
+            <a class="btn ghost" href="https://github.com/impa365/museai-router" target="_blank" rel="noopener">Ver no GitHub <span class="arrow">↗</span></a>
+          </div>
+          <div class="hero-meta">
+            <span><i class="check">✓</i> Python + FastAPI</span>
+            <span><i class="check">✓</i> Windows e Linux</span>
+            <span><i class="check">✓</i> OpenAI / Anthropic</span>
+          </div>
+        </div>
+        <div class="hero-art">
+          <div class="browser">
+            <div class="browser-bar">
+              <span class="b-dot red"></span><span class="b-dot yellow"></span><span class="b-dot green"></span>
+              <span class="b-url">127.0.0.1:8787/admin</span>
+            </div>
+            <img src="assets/screenshots/dashboard.png" alt="Painel do Muse Router com contas, quota e tarefas">
+          </div>
+          <div class="float-card float-chat">
+            <span class="fc-icon">💬</span>
+            <div><strong>Chat</strong><small>OpenAI-compatible</small></div>
+          </div>
+          <div class="float-card float-image">
+            <span class="fc-icon">🖼️</span>
+            <div><strong>Imagem</strong><small>1600 × 1600</small></div>
+          </div>
+        </div>
+      </div>
+      <div class="container">
+        <div class="risk-strip">
+          <span>⚠️</span>
+          <p><strong>Projeto independente, não afiliado ao muse.ai.</strong> Automação pode violar os Termos de Uso e suspender a conta. Use uma conta secundária. <a href="https://github.com/impa365/museai-router/blob/main/DISCLAIMER.md" target="_blank" rel="noopener">Ler aviso completo</a>.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="features">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="eyebrow">RECURSOS</span>
+          <h2>Tudo que a interface faz, em uma API.</h2>
+          <p>Um router local que fala OpenAI e Anthropic, com o que o muse.ai entrega de melhor — e o que a interface não entrega sozinha.</p>
+        </div>
+        <div class="feature-grid">
+          <article class="feature-card reveal">
+            <div class="feature-icon chat"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H8l-4 4V5Zm3 4h10M7 12h7"/></svg></div>
+            <h3>Chat, Responses e Anthropic</h3>
+            <p>Funciona com OpenAI SDK, Codex, Claude, Cline, LangChain, n8n e qualquer cliente compatível.</p>
+            <span class="tag">3 protocolos</span>
+          </article>
+          <article class="feature-card reveal">
+            <div class="feature-icon image"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v14H4V5Zm2 2v7l3-3 2.5 2.5L15 10l3 4v3H6V7Zm3 1.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3Z"/></svg></div>
+            <h3>Imagens em 1600px</h3>
+            <p>Texto → imagem e edição com referência. O router abre o viewer e pega a imagem original, não o thumbnail.</p>
+            <span class="tag">1:1 · 16:9 · 9:16</span>
+          </article>
+          <article class="feature-card reveal">
+            <div class="feature-icon video"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h12v12H4V6Zm14 3 3-2v10l-3-2V9Z"/></svg></div>
+            <h3>Vídeos MP4</h3>
+            <p>Tarefa assíncrona, polling e download em <code>/v1/videos</code>. Vídeo real em 1280×720.</p>
+            <span class="tag">5s a 10s</span>
+          </article>
+          <article class="feature-card reveal">
+            <div class="feature-icon threads"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h12v16l-6-3-6 3V4Zm3 4h6M9 12h4"/></svg></div>
+            <h3>Threads por sessão</h3>
+            <p>Cada conversa do cliente vira um chat próprio no muse.ai. Header, <code>user</code>, <code>metadata</code> ou fallback automático.</p>
+            <span class="tag">contexto preservado</span>
+          </article>
+          <article class="feature-card reveal">
+            <div class="feature-icon keys"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 7a4 4 0 1 1-3.4 6.1L5.5 19.2 4 17.7l1.2-1.2-1.5-1.5 1.5-1.5 1.5 1.5 1.1-1.1-1.5-1.5 1.5-1.5 1.5 1.5 1.8-1.8A4 4 0 0 1 15 7Zm0 2.2a1.8 1.8 0 1 0 0 3.6 1.8 1.8 0 0 0 0-3.6Z"/></svg></div>
+            <h3>API keys por conta</h3>
+            <p>Crie uma key por pessoa ou time e escolha exatamente quais contas e modelos ela pode usar. Escopo estrito, sem vazamento.</p>
+            <span class="tag">multi-tenant</span>
+          </article>
+          <article class="feature-card reveal">
+            <div class="feature-icon pool"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 4v6c0 4.4-3 7.7-8 9-5-1.3-8-4.6-8-9V7l8-4Zm0 4v5m0 0v5m0-5H8m4 0h4"/></svg></div>
+            <h3>Multi-conta + failover</h3>
+            <p>Pool de contas, proxy por conta, renovação automática e failover. Se uma conta cai, outra assume.</p>
+            <span class="tag">pool LRU</span>
+          </article>
+          <article class="feature-card reveal">
+            <div class="feature-icon panel"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v16H4V4Zm0 5h16M8 4v16m4-11h4m-4 4h4"/></svg></div>
+            <h3>Painel admin</h3>
+            <p>Login, CSRF, auditoria, galeria, quota do muse.ai e gerência de contas, keys e threads.</p>
+            <span class="tag">/admin</span>
+          </article>
+          <article class="feature-card reveal">
+            <div class="feature-icon shield"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5l-8-3Zm0 4.2 4 1.5V11c0 3.4-1.9 6.6-4 7.7-2.1-1.1-4-4.3-4-7.7V7.7l4-1.5Z"/></svg></div>
+            <h3>Cofre e auditoria</h3>
+            <p>Cookies criptografados com Fernet, API keys com hash, CORS restrito e log de ações no painel.</p>
+            <span class="tag">local-first</span>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section how" id="how">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="eyebrow">COMO FUNCIONA</span>
+          <h2>Três peças. Nenhuma aba aberta.</h2>
+          <p>A extensão lê os cookies HttpOnly que o site não deixa o JavaScript ler. O router usa essa sessão em um Chromium headless e expõe uma API limpa.</p>
+        </div>
+        <div class="steps">
+          <article class="step reveal">
+            <span class="step-num">01</span>
+            <div class="step-icon">🔐</div>
+            <h3>Importe a sessão</h3>
+            <p>Instale a extensão, abra o muse.ai logado e clique em <strong>Ler cookies → Conectar</strong>. O cofre fica só na sua máquina.</p>
+          </article>
+          <article class="step reveal">
+            <span class="step-num">02</span>
+            <div class="step-icon">⚙️</div>
+            <h3>Rode o router</h3>
+            <p>FastAPI + Playwright em <code>127.0.0.1:8787</code>. Painel em <code>/admin</code>, API em <code>/v1</code>.</p>
+          </article>
+          <article class="step reveal">
+            <span class="step-num">03</span>
+            <div class="step-icon">🔌</div>
+            <h3>Aponte seu cliente</h3>
+            <p>Base URL <code>http://127.0.0.1:8787/v1</code> e a API key do painel. Pronto: OpenAI, Claude, Codex, Cline, n8n.</p>
+          </article>
+        </div>
+        <div class="flow reveal" aria-label="Fluxo do Muse Router">
+          <div class="flow-node"><strong>Extensão</strong><small>cookies HttpOnly</small></div>
+          <span class="flow-arrow">→</span>
+          <div class="flow-node accent"><strong>Muse Router</strong><small>cofre + Playwright</small></div>
+          <span class="flow-arrow">→</span>
+          <div class="flow-node"><strong>muse.ai</strong><small>chat · imagem · vídeo</small></div>
+          <span class="flow-arrow">→</span>
+          <div class="flow-node"><strong>Seu cliente</strong><small>OpenAI / Anthropic</small></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="screenshots">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="eyebrow">SCREENSHOTS</span>
+          <h2>Um painel que você quer abrir.</h2>
+          <p>Contas, keys, threads, galeria e segurança no mesmo lugar. Clique para ampliar.</p>
+        </div>
+        <div class="shots">
+          <figure class="shot reveal">
+            <button class="shot-btn" data-lightbox="assets/screenshots/dashboard.png" aria-label="Ampliar dashboard">
+              <img src="assets/screenshots/dashboard.png" alt="Dashboard do Muse Router">
+            </button>
+            <figcaption><strong>Visão geral</strong><span>contas, quota, tarefas e mídia</span></figcaption>
+          </figure>
+          <figure class="shot reveal">
+            <button class="shot-btn" data-lightbox="assets/screenshots/api-keys.png" aria-label="Ampliar API keys">
+              <img src="assets/screenshots/api-keys.png" alt="API keys com escopo de contas">
+            </button>
+            <figcaption><strong>API keys</strong><span>cada key com suas contas e modelos</span></figcaption>
+          </figure>
+          <figure class="shot reveal">
+            <button class="shot-btn" data-lightbox="assets/screenshots/galeria.png" aria-label="Ampliar galeria">
+              <img src="assets/screenshots/galeria.png" alt="Galeria de imagens e vídeos gerados">
+            </button>
+            <figcaption><strong>Galeria</strong><span>imagens e vídeos gerados</span></figcaption>
+          </figure>
+          <figure class="shot reveal">
+            <button class="shot-btn" data-lightbox="assets/screenshots/quota.png" aria-label="Ampliar quota">
+              <img src="assets/screenshots/quota.png" alt="Quota do muse.ai">
+            </button>
+            <figcaption><strong>Quota</strong><span>leitura do painel do muse.ai</span></figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="quickstart">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="eyebrow">QUICK START</span>
+          <h2>Do zero ao primeiro request.</h2>
+          <p>Python 3.10+, Playwright e uma conta no muse.ai. O resto é rápido.</p>
+        </div>
+        <div class="code-card reveal">
+          <div class="tabs" data-tabs>
+            <button class="tab active" data-tab="win">Windows</button>
+            <button class="tab" data-tab="nix">Linux / macOS</button>
+            <button class="tab" data-tab="ext">Extensão</button>
+          </div>
+          <div class="tab-panel active" data-panel="win">
+            <button class="copy" data-copy="code-win">Copiar</button>
+            <pre><code id="code-win">git clone https://github.com/impa365/museai-router.git
+cd museai-router
+python -m pip install -r requirements.txt
+python -m playwright install chromium
+
+$env:MUSE_ROUTER_MODE="playwright"
+python -m uvicorn app:app --host 127.0.0.1 --port 8787</code></pre>
+          </div>
+          <div class="tab-panel" data-panel="nix">
+            <button class="copy" data-copy="code-nix">Copiar</button>
+            <pre><code id="code-nix">git clone https://github.com/impa365/museai-router.git
+cd museai-router
+python3 -m pip install -r requirements.txt
+python3 -m playwright install chromium
+
+MUSE_ROUTER_MODE=playwright python3 -m uvicorn app:app --host 127.0.0.1 --port 8787</code></pre>
+          </div>
+          <div class="tab-panel" data-panel="ext">
+            <ol class="steps-list">
+              <li>Abra <code>chrome://extensions</code> e ative o modo desenvolvedor.</li>
+              <li>Carregue a pasta <code>extension/</code> do repositório.</li>
+              <li>No popup, confirme <code>http://127.0.0.1:8787</code> e clique em <strong>Ler cookies</strong>.</li>
+              <li>Clique em <strong>Conectar</strong>. A conta aparece no painel <code>/admin</code>.</li>
+            </ol>
+          </div>
+        </div>
+        <p class="quick-note reveal">A senha inicial do painel fica em <code>data/admin_password.txt</code>. Gere a API key em <strong>Painel → Segurança</strong> ou <strong>API keys</strong>.</p>
+      </div>
+    </section>
+
+    <section class="section" id="api">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="eyebrow">API</span>
+          <h2>OpenAI-compatible de verdade.</h2>
+          <p>Troque a base URL e a key. O resto do seu código continua igual.</p>
+        </div>
+        <div class="code-card reveal">
+          <div class="tabs" data-tabs>
+            <button class="tab active" data-tab="chat">Chat</button>
+            <button class="tab" data-tab="img">Imagem</button>
+            <button class="tab" data-tab="vid">Vídeo</button>
+            <button class="tab" data-tab="resp">Responses</button>
+          </div>
+          <div class="tab-panel active" data-panel="chat">
+            <button class="copy" data-copy="code-chat">Copiar</button>
+            <pre><code id="code-chat">curl http://127.0.0.1:8787/v1/chat/completions \
+  -H "Authorization: Bearer sk-muse-..." \
+  -H "X-Muse-Session: conversa-123" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "muse-spark",
+    "messages": [{"role":"user","content":"Olá!"}]
+  }'</code></pre>
+          </div>
+          <div class="tab-panel" data-panel="img">
+            <button class="copy" data-copy="code-img">Copiar</button>
+            <pre><code id="code-img">curl http://127.0.0.1:8787/v1/images/generations \
+  -H "Authorization: Bearer sk-muse-..." \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "muse-image",
+    "prompt": "Um cubo azul minimalista",
+    "size": "1:1"
+  }'</code></pre>
+          </div>
+          <div class="tab-panel" data-panel="vid">
+            <button class="copy" data-copy="code-vid">Copiar</button>
+            <pre><code id="code-vid"># cria a tarefa
+curl http://127.0.0.1:8787/v1/videos \
+  -H "Authorization: Bearer sk-muse-..." \
+  -H "Content-Type: application/json" \
+  -d '{"prompt":"Um barco de papel no lago","duration":5,"size":"16:9"}'
+
+# consulta e baixa
+curl http://127.0.0.1:8787/v1/videos/task_... \
+  -H "Authorization: Bearer sk-muse-..."
+curl -L http://127.0.0.1:8787/v1/videos/task_.../content \
+  -H "Authorization: Bearer sk-muse-..." -o video.mp4</code></pre>
+          </div>
+          <div class="tab-panel" data-panel="resp">
+            <button class="copy" data-copy="code-resp">Copiar</button>
+            <pre><code id="code-resp">curl http://127.0.0.1:8787/v1/responses \
+  -H "Authorization: Bearer sk-muse-..." \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "muse-spark",
+    "input": "Explique FastAPI em uma frase"
+  }'</code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="security">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="eyebrow">SEGURANÇA</span>
+          <h2>Local por padrão. Sem telemetria.</h2>
+          <p>Seus cookies não passam por nenhum servidor nosso. O cofre, as keys e a mídia ficam na sua máquina.</p>
+        </div>
+        <div class="security-grid">
+          <article class="security-card reveal"><span>🔐</span><h3>Cofre Fernet</h3><p>Cookies criptografados em <code>data/vault.json</code>; a chave fica em <code>data/.key</code>.</p></article>
+          <article class="security-card reveal"><span>🏠</span><h3>Local-first</h3><p>O router escuta em <code>127.0.0.1</code>. Nada de telemetria ou nuvem por padrão.</p></article>
+          <article class="security-card reveal"><span>🔑</span><h3>Keys com hash</h3><p>A chave bruta aparece uma vez; o disco guarda só o hash. Rotacione quando quiser.</p></article>
+          <article class="security-card reveal"><span>🛡️</span><h3>CSRF + CSP</h3><p>Painel com sessão HttpOnly, SameSite=Strict, CSRF e headers de segurança.</p></article>
+          <article class="security-card reveal"><span>🌐</span><h3>CORS restrito</h3><p>Só extensões e localhost. Site externo não chama o seu router.</p></article>
+          <article class="security-card reveal"><span>📝</span><h3>Auditoria</h3><p>Login, renovação, proxy, keys e exclusões ficam em <code>data/audit.log</code>.</p></article>
+        </div>
+        <div class="security-links reveal">
+          <a class="btn ghost" href="https://github.com/impa365/museai-router/blob/main/SECURITY.md" target="_blank" rel="noopener">Política de segurança</a>
+          <a class="btn ghost" href="https://github.com/impa365/museai-router/blob/main/DISCLAIMER.md" target="_blank" rel="noopener">Aviso de risco</a>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="open-source">
+      <div class="container">
+        <div class="license-card reveal">
+          <div>
+            <span class="eyebrow">OPEN SOURCE</span>
+            <h2>Aberto para aprender. Comercial para escalar.</h2>
+            <p>O código é <strong>AGPL-3.0</strong>: se você modificar e oferecer como serviço de rede, precisa abrir as modificações. Para uso fechado, white-label ou SaaS proprietário, existe <strong>licença comercial</strong>.</p>
+            <div class="hero-actions">
+              <a class="btn primary" href="https://github.com/impa365/museai-router" target="_blank" rel="noopener">GitHub</a>
+              <a class="btn ghost" href="https://github.com/impa365/museai-router/blob/main/COMMERCIAL.md" target="_blank" rel="noopener">Licença comercial</a>
+            </div>
+          </div>
+          <div class="license-badges">
+            <span class="badge">AGPL-3.0</span>
+            <span class="badge">Python</span>
+            <span class="badge">FastAPI</span>
+            <span class="badge">Playwright</span>
+            <span class="badge">OpenAI API</span>
+            <span class="badge">Anthropic API</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section donate" id="donate">
+      <div class="container donate-grid">
+        <div class="donate-copy reveal">
+          <span class="eyebrow">APOIAR O PROJETO</span>
+          <h2>Se te ajudou, paga um café.</h2>
+          <p>O projeto é aberto e sem anúncios. Doação via PIX, qualquer valor. O QR já contém a chave; não precisa digitar e-mail.</p>
+          <div class="pix-box">
+            <code id="pixCode">00020101021126590014br.gov.bcb.pix0115pix@impa365.com0218DOACAO MUSE ROUTER5204000053039865802BR5907IMPA3656006BRASIL62070503***63049134</code>
+            <button class="btn primary small" data-copy="pixCode">Copiar PIX</button>
+          </div>
+        </div>
+        <div class="donate-qr reveal">
+          <img src="assets/donate-qr.png" alt="QR Code PIX para doação">
+          <small>Escaneie no app do seu banco</small>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="faq">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="eyebrow">FAQ</span>
+          <h2>Perguntas diretas.</h2>
+        </div>
+        <div class="faq reveal">
+          <details>
+            <summary>Isso é uma API oficial do muse.ai?</summary>
+            <p>Não. É um projeto independente que usa a interface web e a sessão da sua conta. Não tem vínculo com o muse.ai.</p>
+          </details>
+          <details>
+            <summary>Preciso de conta paga no muse.ai?</summary>
+            <p>Sim. O projeto não contorna pagamento, não cria contas e não fornece acesso gratuito. Você usa a sua conta e a sua quota.</p>
+          </details>
+          <details>
+            <summary>Funciona com OpenCode, n8n, Cline e Codex?</summary>
+            <p>Sim. Qualquer cliente OpenAI ou Anthropic-compatible funciona. Para separar conversas, use o header <code>X-Muse-Session</code>; clientes que mandam histórico completo se separam sozinhos.</p>
+          </details>
+          <details>
+            <summary>Minha conta pode ser suspensa?</summary>
+            <p>Sim. Automação pode violar os Termos de Uso. Use uma conta secundária e leia o <a href="https://github.com/impa365/museai-router/blob/main/DISCLAIMER.md" target="_blank" rel="noopener">aviso de risco</a>.</p>
+          </details>
+          <details>
+            <summary>Gera imagens e vídeos?</summary>
+            <p>Sim. Imagens em <code>/v1/images/generations</code> e <code>/v1/images/edits</code>, com original em 1600px. Vídeos em <code>/v1/videos</code>, com polling e download MP4.</p>
+          </details>
+          <details>
+            <summary>Onde ficam meus cookies?</summary>
+            <p>No seu computador, em <code>data/vault.json</code>, criptografado com Fernet. Este site é só uma landing page estática e não recebe nada.</p>
+          </details>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-grid">
+      <div class="footer-brand">
+        <img src="assets/logo.svg" alt="">
+        <div><strong>Muse Router</strong><span>Projeto independente · não afiliado ao muse.ai</span></div>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/impa365/museai-router" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/impa365/museai-router/blob/main/README.md" target="_blank" rel="noopener">Docs</a>
+        <a href="https://github.com/impa365/museai-router/blob/main/LICENSE" target="_blank" rel="noopener">AGPL-3.0</a>
+        <a href="https://github.com/impa365/museai-router/blob/main/DISCLAIMER.md" target="_blank" rel="noopener">Aviso</a>
+      </div>
+      <p class="footer-note">© 2026 Impa365 · feito com FastAPI, Playwright e café.</p>
+    </div>
+  </footer>
+
+  <div class="lightbox" id="lightbox" aria-hidden="true">
+    <button class="lightbox-close" id="lightboxClose" aria-label="Fechar">×</button>
+    <img id="lightboxImage" src="" alt="">
+  </div>
+
+  <div class="toast" id="toast"></div>
+  <script src="app.js?v=20261210-2"></script>
+</body>
+</html>

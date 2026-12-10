@@ -12,3 +12,8 @@ __pycache__/
 .env
 .venv/
 venv/
+
+# Artefatos de deploy/preview
+site-deploy.tar.gz
+site-preview.log
+site-preview.err
