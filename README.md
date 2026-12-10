@@ -2,6 +2,8 @@
 
 API local no estilo OpenAI para o **muse.ai**, usando a sessão importada pela extensão **Muse Router Connector**.
 
+> **Projeto independente, não afiliado ao muse.ai.** A automação usa a interface web e pode violar os Termos de Uso do serviço. Use por sua conta e risco, de preferência com uma conta secundária.
+
 ```text
 Extensão (cookies HttpOnly) → POST /connect/muse/cookie → cofre criptografado
 Cliente (OpenAI SDK/curl)  → POST /v1/chat/completions → muse.ai (Playwright headless)
@@ -36,7 +38,8 @@ museai-router/
 | `POST /v1/videos` + polling + `/content` | ✅ vídeo real |
 | Streaming real (deltas do DOM) | ✅ chat, responses e messages |
 | Multi-conta + failover + proxy por conta | ✅ |
-| Painel admin | ✅ `/admin` |
+| Painel admin | ✅ `/admin` com login, CSRF e auditoria |
+| API key gerenciável + CORS restrito | ✅ |
 | Leitura de quota do muse.ai | ✅ `/accounts/{id}/quota` |
 | Cliente Playwright (página quente por conta) | ✅ funcionando |
 
@@ -266,9 +269,11 @@ O proxy vale tanto para o navegador quanto para `/api/session` e `/api/hatch/vm/
 
 ### Painel admin
 
-Abra `http://127.0.0.1:8787/admin`. Se `MUSE_ROUTER_API_KEY` estiver definido, cole a chave no topo da página.
+Abra `http://127.0.0.1:8787/admin`.
 
-Mostra contas, status, validade, proxy, tarefas e mídia gerada; permite renovar, testar, ativar/desativar, editar proxy e excluir.
+Na primeira execução o router gera uma senha em `data/admin_password.txt` (ou use `MUSE_ROUTER_ADMIN_PASSWORD`). A sessão é um cookie **HttpOnly + SameSite=Strict** de 12h; as ações exigem o header CSRF `X-Muse-CSRF: 1`.
+
+O painel tem dashboard, contas, tarefas, galeria e segurança. Por ele você renova, testa, lê quota, edita proxy, ativa/desativa, exclui, gera API key e troca a senha.
 
 ### Imagem assíncrona
 
@@ -315,11 +320,19 @@ Com `stream: true`, o router lê o DOM a cada ~120ms e envia os deltas conforme 
 
 ## 5. Segurança
 
-- O cofre fica em `data/vault.json`, criptografado com Fernet.
-- A chave fica em `data/.key` (ou `MUSE_ROUTER_KEY`). **Não versione** `data/`.
-- Cookie é a conta inteira; use `127.0.0.1` ou HTTPS + API key.
+- Painel com login por senha, cookie **HttpOnly + SameSite=Strict**, CSRF e limite de 5 tentativas por minuto.
+- Cabeçalhos de segurança: CSP, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy` e `Permissions-Policy`.
+- CORS restrito a extensões (`chrome-extension://`, `moz-extension://`) e `localhost`/`127.0.0.1`.
+- `/accounts`, `/admin/*` e ações de manutenção exigem sessão do painel **ou** API key.
+- `/v1/*` exige API key quando ela está ativada. Gere/rotacione em **Painel → Segurança**; a chave fica em `data/api_key.txt`.
+- Senha do painel em `data/admin_password.txt` (ou `MUSE_ROUTER_ADMIN_PASSWORD`). Segredo das sessões em `data/.admin_secret`.
+- Auditoria de login, renovação, proxy, API key e exclusões em `data/audit.log`.
+- O cofre fica em `data/vault.json`, criptografado com Fernet; a chave em `data/.key` (ou `MUSE_ROUTER_KEY`). **Nunca versione** `data/`.
+- No Windows, `data/` recebe ACL restrita ao usuário atual (`MUSE_ROUTER_HARDEN_DATA=0` desativa).
+- Cookie é a conta inteira. Use `127.0.0.1` ou HTTPS + API key.
 - O `hatch_vml` (~2 dias) é renovado automaticamente pelo `/api/session`; o `hatch_sess` (~30 dias) também é atualizado quando o muse.ai o rotaciona.
 - TLS usa o armazenamento de certificados do Windows via `truststore` (funciona atrás de proxy corporativo).
+- Se for expor na internet: coloque atrás de HTTPS (Caddy/Nginx), mantenha o serviço em `127.0.0.1`, use API key forte e não abra `/admin` sem TLS.
 - Use conta secundária para automação; a automação não é oficial e pode violar os termos do muse.ai.
 
 ---
@@ -343,26 +356,31 @@ O endpoint `POST /accounts/{id}/probe` salva screenshot/HTML da página para dep
 |---|---|---|---|
 | GET | `/health` | não | status |
 | POST | `/connect/muse/cookie` | sim* | recebe a sessão da extensão |
-| GET | `/accounts` | sim* | lista contas (sem cookies) |
-| PATCH | `/accounts/{id}` | sim* | label, enabled e proxy |
-| DELETE | `/accounts/{id}` | sim* | remove conta |
-| POST | `/accounts/{id}/renew` | sim* | renova sessão/VM sem navegador |
-| POST | `/accounts/renew` | sim* | renova todas as contas |
-| GET | `/accounts/{id}/quota` | sim* | quota semanal do muse.ai |
-| POST | `/accounts/{id}/probe` | sim* | screenshot/HTML no Playwright |
-| GET | `/admin` | não | painel web |
-| GET | `/admin/status` | sim* | dados do painel |
+| GET | `/accounts` | sessão/API key | lista contas (sem cookies) |
+| PATCH | `/accounts/{id}` | sessão/API key | label, enabled e proxy |
+| DELETE | `/accounts/{id}` | sessão/API key | remove conta |
+| POST | `/accounts/{id}/renew` | sessão/API key | renova sessão/VM sem navegador |
+| POST | `/accounts/renew` | sessão/API key | renova todas as contas |
+| GET | `/accounts/{id}/quota` | sessão/API key | quota semanal do muse.ai |
+| POST | `/accounts/{id}/probe` | sessão/API key | screenshot/HTML no Playwright |
+| GET | `/admin` | não | painel web (login na tela) |
+| POST | `/admin/login` | não | cria a sessão do painel |
+| POST | `/admin/logout` | não | encerra a sessão |
+| GET | `/admin/status` | sessão/API key | dados do painel |
+| POST | `/admin/password` | sessão/API key | troca a senha |
+| POST | `/admin/api-key` | sessão/API key | gera/desativa API key |
+| GET | `/admin/audit` | sessão/API key | últimos eventos |
 | GET | `/v1/models` | não | modelos (spark, image, video) |
-| POST | `/v1/chat/completions` | sim* | chat (normal ou SSE real) |
-| POST | `/v1/responses` | sim* | Codex/Responses API (texto) |
-| POST | `/v1/messages` | sim* | Anthropic Messages API (texto) |
-| POST | `/v1/images/generations` | sim* | text-to-image |
-| POST | `/v1/images/edits` | sim* | image-to-image (multipart/JSON) |
-| POST | `/v1/images/tasks` | sim* | fila assíncrona de imagem |
-| GET | `/v1/images/tasks/{id}` | sim* | status da imagem |
-| POST | `/v1/videos` | sim* | cria tarefa de vídeo |
-| GET | `/v1/videos/{id}` | sim* | status da tarefa |
-| GET | `/v1/videos/{id}/content` | sim* | baixa o MP4 |
+| POST | `/v1/chat/completions` | API key* | chat (normal ou SSE real) |
+| POST | `/v1/responses` | API key* | Codex/Responses API (texto) |
+| POST | `/v1/messages` | API key* | Anthropic Messages API (texto) |
+| POST | `/v1/images/generations` | API key* | text-to-image |
+| POST | `/v1/images/edits` | API key* | image-to-image (multipart/JSON) |
+| POST | `/v1/images/tasks` | API key* | fila assíncrona de imagem |
+| GET | `/v1/images/tasks/{id}` | API key* | status da imagem |
+| POST | `/v1/videos` | API key* | cria tarefa de vídeo |
+| GET | `/v1/videos/{id}` | API key* | status da tarefa |
+| GET | `/v1/videos/{id}/content` | API key* | baixa o MP4 |
 | GET | `/v1/media/{name}` | não | serve imagem/vídeo gerado |
 
-\* exigido só se `MUSE_ROUTER_API_KEY` estiver definido.
+\* `/v1/*` exige API key **somente se ela estiver ativada** (Painel → Segurança). `/accounts` e `/admin/*` sempre exigem sessão do painel ou API key.

@@ -12,15 +12,19 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
+import hmac
 import json
 import os
+import secrets
+import subprocess
 import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
@@ -36,10 +40,90 @@ from muse_client import (
 )
 from vault import CookieVault
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 MODE = os.environ.get("MUSE_ROUTER_MODE", "mock").strip().lower()
-API_KEY = os.environ.get("MUSE_ROUTER_API_KEY", "").strip()
 KEEPALIVE_INTERVAL = int(os.environ.get("MUSE_ROUTER_KEEPALIVE_SECONDS", "900"))
+
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = BASE_DIR / "data"
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _harden_data_dir() -> None:
+    """Restringe data/ ao usuário atual (ACL no Windows, 0700 no resto)."""
+    if os.environ.get("MUSE_ROUTER_HARDEN_DATA", "1") == "0":
+        return
+    try:
+        if os.name == "nt":
+            user = os.environ.get("USERNAME") or os.environ.get("USER")
+            if user:
+                subprocess.run(
+                    ["icacls", str(DATA_DIR), "/inheritance:r",
+                     "/grant:r", f"{user}:(OI)(CI)F"],
+                    capture_output=True, timeout=15, check=False,
+                )
+        else:
+            os.chmod(DATA_DIR, 0o700)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+_harden_data_dir()
+ADMIN_PASSWORD_FILE = DATA_DIR / "admin_password.txt"
+ADMIN_SECRET_FILE = DATA_DIR / ".admin_secret"
+API_KEY_FILE = DATA_DIR / "api_key.txt"
+AUDIT_FILE = DATA_DIR / "audit.log"
+SESSION_TTL = 12 * 3600
+SESSION_COOKIE = "muse_admin"
+CSRF_HEADER = "x-muse-csrf"
+
+
+def _load_admin_password() -> str:
+    env = os.environ.get("MUSE_ROUTER_ADMIN_PASSWORD", "").strip()
+    if env:
+        return env
+    if ADMIN_PASSWORD_FILE.exists():
+        value = ADMIN_PASSWORD_FILE.read_text(encoding="utf-8").strip()
+        if value:
+            return value
+    value = secrets.token_urlsafe(12)
+    ADMIN_PASSWORD_FILE.write_text(value, encoding="utf-8")
+    try:
+        os.chmod(ADMIN_PASSWORD_FILE, 0o600)
+    except OSError:
+        pass
+    return value
+
+
+def _load_admin_secret() -> bytes:
+    env = os.environ.get("MUSE_ROUTER_ADMIN_SECRET", "").strip()
+    if env:
+        return env.encode("utf-8")
+    if ADMIN_SECRET_FILE.exists():
+        value = ADMIN_SECRET_FILE.read_bytes().strip()
+        if value:
+            return value
+    value = secrets.token_bytes(32)
+    ADMIN_SECRET_FILE.write_bytes(value)
+    try:
+        os.chmod(ADMIN_SECRET_FILE, 0o600)
+    except OSError:
+        pass
+    return value
+
+
+def _load_api_key() -> str:
+    env = os.environ.get("MUSE_ROUTER_API_KEY", "").strip()
+    if env:
+        return env
+    if API_KEY_FILE.exists():
+        return API_KEY_FILE.read_text(encoding="utf-8").strip()
+    return ""
+
+
+API_KEY = _load_api_key()
+ADMIN_PASSWORD = _load_admin_password()
+ADMIN_SECRET = _load_admin_secret()
 
 vault = CookieVault()
 client = get_client(MODE)
@@ -48,6 +132,63 @@ if hasattr(client, "bind_vault"):
 
 _last_renew: dict[str, float] = {}
 _last_renew_lock = threading.Lock()
+
+_LOGIN_ATTEMPTS: dict[str, list[float]] = {}
+_LOGIN_LOCK = threading.Lock()
+
+
+def _audit(action: str, detail: str = "") -> None:
+    try:
+        with open(AUDIT_FILE, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "ts": int(time.time()),
+                "action": action,
+                "detail": str(detail)[:500],
+            }, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def _is_https(request: Request) -> bool:
+    proto = (request.headers.get("x-forwarded-proto") or "").lower()
+    return request.url.scheme == "https" or "https" in proto
+
+
+def _session_token(expires: int) -> str:
+    sig = hmac.new(
+        ADMIN_SECRET, f"muse-admin:{expires}".encode("utf-8"), hashlib.sha256,
+    ).hexdigest()
+    return f"{expires}.{sig}"
+
+
+def _verify_session(value: str | None) -> bool:
+    if not value or "." not in value:
+        return False
+    raw_exp, sig = value.split(".", 1)
+    try:
+        expires = int(raw_exp)
+    except ValueError:
+        return False
+    if expires < time.time():
+        return False
+    expected = hmac.new(
+        ADMIN_SECRET, f"muse-admin:{expires}".encode("utf-8"), hashlib.sha256,
+    ).hexdigest()
+    return hmac.compare_digest(sig, expected)
+
+
+def _login_rate_check(ip: str) -> None:
+    now = time.time()
+    with _LOGIN_LOCK:
+        attempts = [t for t in _LOGIN_ATTEMPTS.get(ip, []) if now - t < 60]
+        if len(attempts) >= 5:
+            raise HTTPException(
+                status_code=429,
+                detail="muitas tentativas; aguarde 1 minuto",
+                headers={"Retry-After": "60"},
+            )
+        attempts.append(now)
+        _LOGIN_ATTEMPTS[ip] = attempts
 
 
 class AccountPool:
@@ -172,9 +313,13 @@ def _run_with_failover(fn, account_id: str | None = None):
 app = FastAPI(title="Muse Router", version=VERSION)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[],
+    allow_origin_regex=(
+        r"^(chrome-extension://.*|moz-extension://.*|"
+        r"http://(127\.0\.0\.1|localhost)(:\d+)?)$"
+    ),
     allow_credentials=False,
-    allow_methods=["*"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -194,12 +339,57 @@ async def _http_error(request: Request, exc: HTTPException):
     return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
 
 
-def require_key(authorization: str | None = Header(default=None)) -> None:
+@app.middleware("http")
+async def _security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault(
+        "Permissions-Policy", "camera=(), microphone=(), geolocation=()",
+    )
+    if request.url.path == "/admin" or request.url.path.startswith("/admin/"):
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; img-src 'self' data: blob:; "
+            "media-src 'self' blob:; style-src 'self' 'unsafe-inline'; "
+            "script-src 'self'; connect-src 'self'; frame-ancestors 'none'; "
+            "base-uri 'none'; form-action 'self'"
+        )
+        response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
+def _token_from(authorization: str | None, x_api_key: str | None) -> str:
+    token = (x_api_key or "").strip()
+    if not token and authorization and authorization.startswith("Bearer "):
+        token = authorization[7:].strip()
+    return token
+
+
+def require_key(
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+) -> None:
     if not API_KEY:
         return
-    expected = "Bearer " + API_KEY
-    if authorization != expected:
+    token = _token_from(authorization, x_api_key)
+    if not token or not hmac.compare_digest(token, API_KEY):
         raise HTTPException(status_code=401, detail="invalid_api_key")
+
+
+def require_admin_or_key(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+) -> None:
+    token = _token_from(authorization, x_api_key)
+    if API_KEY and token and hmac.compare_digest(token, API_KEY):
+        return
+    if not _verify_session(request.cookies.get(SESSION_COOKIE)):
+        raise HTTPException(status_code=401, detail="admin_login_required")
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        if request.headers.get(CSRF_HEADER) != "1":
+            raise HTTPException(status_code=403, detail="csrf_header_required")
 
 
 class CookiePayload(BaseModel):
@@ -399,19 +589,19 @@ def connect_muse_cookie(payload: CookiePayload) -> dict[str, Any]:
     return {"ok": True, "account": account}
 
 
-@app.get("/accounts", dependencies=[Depends(require_key)])
+@app.get("/accounts", dependencies=[Depends(require_admin_or_key)])
 def list_accounts() -> dict[str, Any]:
     return {"ok": True, "accounts": vault.list_accounts()}
 
 
-@app.delete("/accounts/{account_id}", dependencies=[Depends(require_key)])
+@app.delete("/accounts/{account_id}", dependencies=[Depends(require_admin_or_key)])
 def delete_account(account_id: str) -> dict[str, Any]:
     if not vault.delete_account(account_id):
         raise HTTPException(status_code=404, detail="account_not_found")
     return {"ok": True}
 
 
-@app.patch("/accounts/{account_id}", dependencies=[Depends(require_key)])
+@app.patch("/accounts/{account_id}", dependencies=[Depends(require_admin_or_key)])
 def update_account(account_id: str, body: AccountUpdate) -> dict[str, Any]:
     account = vault.get_account(account_id)
     if not account:
@@ -425,7 +615,7 @@ def update_account(account_id: str, body: AccountUpdate) -> dict[str, Any]:
     return {"ok": True, "account": vault.public(vault.get_account(account_id) or account)}
 
 
-@app.post("/accounts/{account_id}/probe", dependencies=[Depends(require_key)])
+@app.post("/accounts/{account_id}/probe", dependencies=[Depends(require_admin_or_key)])
 def probe_account(account_id: str) -> dict[str, Any]:
     account = vault.get_account(account_id)
     if not account:
@@ -440,7 +630,7 @@ def probe_account(account_id: str) -> dict[str, Any]:
     return {"ok": True, "probe": result}
 
 
-@app.post("/accounts/{account_id}/renew", dependencies=[Depends(require_key)])
+@app.post("/accounts/{account_id}/renew", dependencies=[Depends(require_admin_or_key)])
 def renew_account(account_id: str) -> dict[str, Any]:
     account = vault.get_account(account_id)
     if not account:
@@ -465,7 +655,7 @@ def renew_account(account_id: str) -> dict[str, Any]:
     }
 
 
-@app.post("/accounts/renew", dependencies=[Depends(require_key)])
+@app.post("/accounts/renew", dependencies=[Depends(require_admin_or_key)])
 def renew_all_accounts() -> dict[str, Any]:
     results = []
     for account in vault.list_accounts():
@@ -484,7 +674,7 @@ def renew_all_accounts() -> dict[str, Any]:
     return {"ok": True, "results": results}
 
 
-@app.get("/accounts/{account_id}/quota", dependencies=[Depends(require_key)])
+@app.get("/accounts/{account_id}/quota", dependencies=[Depends(require_admin_or_key)])
 def account_quota(account_id: str) -> dict[str, Any]:
     account = vault.get_account(account_id)
     if not account:
@@ -1245,7 +1435,22 @@ def get_media(name: str):
                         headers={"Cache-Control": "private, max-age=3600"})
 
 
-ADMIN_HTML = Path(__file__).resolve().parent / "admin.html"
+ADMIN_HTML = BASE_DIR / "admin.html"
+ADMIN_CSS = BASE_DIR / "admin.css"
+ADMIN_JS = BASE_DIR / "admin.js"
+
+
+class AdminLogin(BaseModel):
+    password: str
+
+
+class PasswordChange(BaseModel):
+    current: str
+    new: str
+
+
+class ApiKeyAction(BaseModel):
+    action: str
 
 
 @app.get("/admin", response_class=HTMLResponse)
@@ -1256,7 +1461,95 @@ def admin_page():
         return HTMLResponse("<h1>admin.html não encontrado</h1>", status_code=500)
 
 
-@app.get("/admin/status", dependencies=[Depends(require_key)])
+@app.get("/admin/assets/{asset}")
+def admin_asset(asset: str):
+    if asset == "admin.css":
+        return FileResponse(ADMIN_CSS, media_type="text/css")
+    if asset == "admin.js":
+        return FileResponse(ADMIN_JS, media_type="application/javascript")
+    raise HTTPException(status_code=404, detail="asset_not_found")
+
+
+@app.post("/admin/login")
+def admin_login(body: AdminLogin, request: Request, response: Response):
+    ip = request.client.host if request.client else "local"
+    _login_rate_check(ip)
+    if not hmac.compare_digest(body.password, ADMIN_PASSWORD):
+        _audit("login_fail", ip)
+        raise HTTPException(status_code=401, detail="senha_incorreta")
+    with _LOGIN_LOCK:
+        _LOGIN_ATTEMPTS.pop(ip, None)
+    expires = int(time.time()) + SESSION_TTL
+    response.set_cookie(
+        SESSION_COOKIE,
+        _session_token(expires),
+        max_age=SESSION_TTL,
+        httponly=True,
+        samesite="strict",
+        secure=_is_https(request),
+        path="/",
+    )
+    _audit("login_ok", ip)
+    return {"ok": True, "expires_at": expires}
+
+
+@app.post("/admin/logout")
+def admin_logout(response: Response):
+    response.delete_cookie(SESSION_COOKIE, path="/")
+    return {"ok": True}
+
+
+@app.post("/admin/password", dependencies=[Depends(require_admin_or_key)])
+def admin_change_password(body: PasswordChange):
+    global ADMIN_PASSWORD
+    if not hmac.compare_digest(body.current, ADMIN_PASSWORD):
+        raise HTTPException(status_code=401, detail="senha_atual_incorreta")
+    if len(body.new) < 8:
+        raise HTTPException(status_code=400, detail="nova_senha_muito_curta")
+    try:
+        ADMIN_PASSWORD_FILE.write_text(body.new, encoding="utf-8")
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"nao consegui salvar: {exc}")
+    ADMIN_PASSWORD = body.new
+    _audit("password_change")
+    return {"ok": True}
+
+
+@app.post("/admin/api-key", dependencies=[Depends(require_admin_or_key)])
+def admin_api_key(body: ApiKeyAction):
+    global API_KEY
+    if body.action == "generate":
+        key = "sk-muse-" + secrets.token_hex(24)
+        try:
+            API_KEY_FILE.write_text(key, encoding="utf-8")
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=f"nao consegui salvar: {exc}")
+        API_KEY = key
+        _audit("api_key_generate")
+        return {"ok": True, "api_key": key}
+    if body.action == "disable":
+        try:
+            API_KEY_FILE.write_text("", encoding="utf-8")
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=f"nao consegui salvar: {exc}")
+        API_KEY = ""
+        _audit("api_key_disable")
+        return {"ok": True, "api_key": ""}
+    raise HTTPException(status_code=400, detail="acao_invalida")
+
+
+@app.get("/admin/audit", dependencies=[Depends(require_admin_or_key)])
+def admin_audit() -> dict[str, Any]:
+    lines: list[str] = []
+    try:
+        if AUDIT_FILE.exists():
+            lines = AUDIT_FILE.read_text(encoding="utf-8").splitlines()[-50:]
+    except OSError:
+        pass
+    return {"ok": True, "lines": lines}
+
+
+@app.get("/admin/status", dependencies=[Depends(require_admin_or_key)])
 def admin_status() -> dict[str, Any]:
     media = []
     try:
@@ -1282,6 +1575,13 @@ def admin_status() -> dict[str, Any]:
         "accounts": vault.list_accounts(),
         "tasks": tasks,
         "media": media,
+        "security": {
+            "api_key_enabled": bool(API_KEY),
+            "admin_password_file": "data/admin_password.txt",
+            "session_ttl": SESSION_TTL,
+            "bind": "127.0.0.1",
+            "tls": False,
+        },
     }
 
 
@@ -1308,6 +1608,10 @@ async def _keepalive_loop() -> None:
 
 @app.on_event("startup")
 async def _startup() -> None:
+    if not os.environ.get("MUSE_ROUTER_ADMIN_PASSWORD"):
+        print(f"[muse-router] senha do painel em {ADMIN_PASSWORD_FILE}", flush=True)
+    if not API_KEY:
+        print("[muse-router] API key desativada (painel > Segurança para gerar)", flush=True)
     asyncio.create_task(_keepalive_loop())
 
 
