@@ -1,0 +1,14 @@
+# Cofre, cookies, mídia e tarefas locais
+data/
+
+# Logs e artefatos de execução
+*.log
+*.err
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Ambientes virtuais e segredos
+.env
+.venv/
+venv/

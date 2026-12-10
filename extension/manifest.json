@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "Muse Router Connector",
+  "description": "Importa a sessão do muse.ai para o seu Muse Router via cookies HttpOnly.",
+  "version": "0.2.0",
+  "permissions": ["cookies", "storage"],
+  "host_permissions": [
+    "https://muse.ai/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "optional_host_permissions": ["https://*/*"],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Muse Router Connector"
+  },
+  "icons": {
+    "16": "icons/16.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  }
+}

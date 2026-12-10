@@ -1,0 +1,1319 @@
+# -*- coding: utf-8 -*-
+"""Muse Router — API local compatível com OpenAI para o muse.ai.
+
+Modos:
+  MUSE_ROUTER_MODE=mock        → respostas simuladas (teste da API)
+  MUSE_ROUTER_MODE=playwright  → navegador headless (em implementação)
+
+Rodar:
+  python -m uvicorn app:app --host 127.0.0.1 --port 8787
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import os
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from pydantic import BaseModel, Field
+
+from muse_client import (
+    MAX_REFS,
+    MEDIA_DIR,
+    MuseAuthError,
+    MuseSessionUnavailable,
+    get_client,
+    normalize_reference,
+    renew_session,
+)
+from vault import CookieVault
+
+VERSION = "0.3.0"
+MODE = os.environ.get("MUSE_ROUTER_MODE", "mock").strip().lower()
+API_KEY = os.environ.get("MUSE_ROUTER_API_KEY", "").strip()
+KEEPALIVE_INTERVAL = int(os.environ.get("MUSE_ROUTER_KEEPALIVE_SECONDS", "900"))
+
+vault = CookieVault()
+client = get_client(MODE)
+if hasattr(client, "bind_vault"):
+    client.bind_vault(vault)
+
+_last_renew: dict[str, float] = {}
+_last_renew_lock = threading.Lock()
+
+
+class AccountPool:
+    """Empréstimo exclusivo por conta: evita duas requisições na mesma sessão."""
+
+    def __init__(self) -> None:
+        self.busy: set[str] = set()
+        self.cond = threading.Condition()
+
+    def acquire(self, account_id: str | None = None,
+                exclude: set[str] | None = None,
+                timeout: float = 300.0) -> dict[str, Any] | None:
+        exclude = set(exclude or [])
+        deadline = time.time() + timeout
+        with self.cond:
+            while True:
+                raw = []
+                for item in vault.list_accounts():
+                    acc = vault.get_account(item["id"])
+                    if not acc or not acc.get("enabled", True):
+                        continue
+                    if acc["id"] in self.busy or acc["id"] in exclude:
+                        continue
+                    raw.append(acc)
+                pick = None
+                if account_id:
+                    pick = next((a for a in raw if a["id"] == account_id), None)
+                elif raw:
+                    pick = min(
+                        raw,
+                        key=lambda a: (
+                            a.get("ok") is False,
+                            a.get("last_used_at") or 0,
+                            a.get("created_at") or 0,
+                        ),
+                    )
+                if pick:
+                    self.busy.add(pick["id"])
+                    vault.touch(pick)
+                    return pick
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    return None
+                self.cond.wait(min(1.0, remaining))
+
+    def release(self, account_id: str) -> None:
+        with self.cond:
+            self.busy.discard(account_id)
+            self.cond.notify_all()
+
+
+POOL = AccountPool()
+
+
+class AccountAuthError(MuseAuthError):
+    def __init__(self, account_id: str, message: str) -> None:
+        super().__init__(message)
+        self.account_id = account_id
+
+
+def _acquire(account_id: str | None = None,
+             exclude: set[str] | None = None) -> dict[str, Any]:
+    acc = POOL.acquire(account_id, exclude)
+    if not acc:
+        raise HTTPException(status_code=409, detail="no_muse_account_available")
+    try:
+        return _renew_account(acc)
+    except MuseAuthError as exc:
+        vault.mark(acc["id"], False, str(exc)[:300])
+        POOL.release(acc["id"])
+        raise AccountAuthError(acc["id"], str(exc)) from exc
+    except Exception:
+        POOL.release(acc["id"])
+        raise
+
+
+def _acquire_working(account_id: str | None = None) -> dict[str, Any]:
+    """Adquire uma conta que também passou pela renovação; tenta outra se preciso."""
+    tried: set[str] = set()
+    last: Exception | None = None
+    for _ in range(2):
+        try:
+            return _acquire(account_id if not tried else None, exclude=tried)
+        except AccountAuthError as exc:
+            tried.add(exc.account_id)
+            last = exc
+    if last is not None:
+        raise last
+    raise HTTPException(status_code=409, detail="no_muse_account_available")
+
+
+def _run_with_failover(fn, account_id: str | None = None):
+    """Executa fn(account) e, se a conta falhar, tenta outra uma vez."""
+    tried: set[str] = set()
+    last: Exception | None = None
+    for _ in range(2):
+        try:
+            acc = _acquire(account_id if not tried else None, exclude=tried)
+        except AccountAuthError as exc:
+            tried.add(exc.account_id)
+            last = exc
+            continue
+        tried.add(acc["id"])
+        try:
+            result = fn(acc)
+            vault.mark(acc["id"], True, "")
+            _persist_result_cookies(acc["id"], result)
+            vault.touch(acc)
+            return result
+        except MuseAuthError as exc:
+            vault.mark(acc["id"], False, str(exc)[:300])
+            last = exc
+        except Exception as exc:  # noqa: BLE001
+            vault.mark(acc["id"], True, f"erro: {str(exc)[:200]}")
+            last = exc
+        finally:
+            POOL.release(acc["id"])
+    if last is not None:
+        raise last
+    raise HTTPException(status_code=409, detail="no_muse_account_available")
+
+app = FastAPI(title="Muse Router", version=VERSION)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.exception_handler(HTTPException)
+async def _http_error(request: Request, exc: HTTPException):
+    # Clientes OpenAI leem {"error": {"message": ...}}; mantém /accounts simples.
+    if request.url.path.startswith("/v1/"):
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"error": {
+                "message": str(exc.detail),
+                "type": "server_error" if exc.status_code >= 500 else "invalid_request_error",
+                "code": exc.status_code,
+            }},
+        )
+    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+
+
+def require_key(authorization: str | None = Header(default=None)) -> None:
+    if not API_KEY:
+        return
+    expected = "Bearer " + API_KEY
+    if authorization != expected:
+        raise HTTPException(status_code=401, detail="invalid_api_key")
+
+
+class CookiePayload(BaseModel):
+    provider: str = "muse"
+    source: str = "muse-router-connector"
+    version: str = "0.1.0"
+    captured_at: str | None = None
+    user_agent: str | None = None
+    cookies: list[dict[str, Any]] = Field(default_factory=list)
+    cookie_header: str | None = ""
+    account: dict[str, Any] | None = None
+
+
+class ChatMessage(BaseModel):
+    role: str
+    content: str | list[dict[str, Any]] | None = None
+
+
+class ChatRequest(BaseModel):
+    model: str = "muse-spark"
+    messages: list[ChatMessage] = Field(default_factory=list)
+    stream: bool = False
+    temperature: float | None = None
+    max_tokens: int | None = None
+    user: str | None = None
+    account_id: str | None = None
+
+
+class ResponsesRequest(BaseModel):
+    model: str = "muse-spark"
+    input: Any = None
+    instructions: str | None = None
+    stream: bool = False
+    max_output_tokens: int | None = None
+    account_id: str | None = None
+
+
+class AnthropicRequest(BaseModel):
+    model: str = "muse-spark"
+    max_tokens: int = 4096
+    messages: list[dict[str, Any]] = Field(default_factory=list)
+    system: Any = None
+    stream: bool = False
+    account_id: str | None = None
+
+
+class ImageRequest(BaseModel):
+    prompt: str = ""
+    model: str = "muse-image"
+    n: int = 1
+    size: str | None = None
+    aspect_ratio: str | None = None
+    response_format: str = "url"
+    images: list[Any] | None = None
+    reference_image: str | None = None
+    image: str | None = None
+    timeout: int | None = None
+    account_id: str | None = None
+
+
+class VideoRequest(BaseModel):
+    prompt: str = ""
+    model: str = "muse-video"
+    duration: int = 6
+    size: str | None = None
+    aspect_ratio: str | None = None
+    resolution: str | None = None
+    images: list[Any] | None = None
+    reference_image: str | None = None
+    image: str | None = None
+    timeout: int | None = None
+    account_id: str | None = None
+
+
+class AccountUpdate(BaseModel):
+    label: str | None = None
+    enabled: bool | None = None
+    proxy: Any = None
+    clear_proxy: bool = False
+
+
+def require_anthropic_key(
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+) -> None:
+    if not API_KEY:
+        return
+    token = ""
+    if x_api_key:
+        token = x_api_key.strip()
+    elif authorization and authorization.startswith("Bearer "):
+        token = authorization[7:].strip()
+    if token != API_KEY:
+        raise HTTPException(status_code=401, detail="invalid_api_key")
+
+
+def _content_text(content: str | list[dict[str, Any]] | None) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            str(x.get("text", "")) for x in content
+            if isinstance(x, dict) and x.get("text")
+        )
+    return ""
+
+
+def prompt_from(messages: list[ChatMessage]) -> str:
+    """Junta o histórico em um prompt (o router é stateless e pode trocar de conta)."""
+    system: list[str] = []
+    turns: list[tuple[str, str]] = []
+    for m in messages:
+        role = (m.role or "").strip().lower()
+        text = _content_text(m.content).strip()
+        if not text:
+            continue
+        if role in ("system", "developer"):
+            system.append(text)
+        else:
+            turns.append((role, text))
+    if len(turns) == 1 and not system and turns[0][0] == "user":
+        return turns[0][1]
+    parts: list[str] = []
+    if system:
+        parts.append("Contexto e instruções:\n" + "\n\n".join(system))
+    for role, text in turns:
+        label = "Assistente" if role == "assistant" else "Usuário"
+        parts.append(f"{label}:\n{text}")
+    return "\n\n".join(parts).strip()
+
+
+def _renew_account(account: dict[str, Any], force: bool = False) -> dict[str, Any]:
+    """Renova a sessão via /api/session e persiste cookies rotacionados.
+
+    Feito no máximo a cada 10 min por conta; falhas de rede não bloqueiam o chat
+    (o navegador ainda pode funcionar com a sessão atual).
+    """
+    account_id = account["id"]
+    now = time.time()
+    with _last_renew_lock:
+        if not force and now - _last_renew.get(account_id, 0) < 600:
+            return account
+        _last_renew[account_id] = now
+    try:
+        sealed = vault.unseal(account)
+        res = renew_session(sealed, wake_vm=True)
+    except MuseAuthError:
+        raise
+    except Exception:
+        return account
+    if res.get("cookies"):
+        updated = vault.update_cookies(
+            account_id, res["cookies"], res.get("cookies_exp"),
+        )
+        if updated:
+            return vault.get_account(account_id) or account
+    return account
+
+
+def _persist_result_cookies(account_id: str, result: dict[str, Any]) -> None:
+    cookies = result.get("cookies")
+    if cookies:
+        try:
+            vault.update_cookies(account_id, cookies, result.get("cookies_exp"))
+        except Exception:
+            pass
+
+
+def _chunks(text: str, size: int = 24):
+    for i in range(0, len(text), size):
+        yield text[i:i + size]
+
+
+def _sse(obj: dict[str, Any]) -> str:
+    return "data: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
+
+
+@app.get("/health")
+def health() -> dict[str, Any]:
+    accounts = vault.list_accounts()
+    return {
+        "ok": True,
+        "service": "muse-router",
+        "version": VERSION,
+        "mode": MODE,
+        "accounts": len(accounts),
+        "authenticated": bool(API_KEY),
+    }
+
+
+@app.post("/connect/muse/cookie", dependencies=[Depends(require_key)])
+def connect_muse_cookie(payload: CookiePayload) -> dict[str, Any]:
+    try:
+        account = vault.save_account(payload.model_dump())
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"ok": True, "account": account}
+
+
+@app.get("/accounts", dependencies=[Depends(require_key)])
+def list_accounts() -> dict[str, Any]:
+    return {"ok": True, "accounts": vault.list_accounts()}
+
+
+@app.delete("/accounts/{account_id}", dependencies=[Depends(require_key)])
+def delete_account(account_id: str) -> dict[str, Any]:
+    if not vault.delete_account(account_id):
+        raise HTTPException(status_code=404, detail="account_not_found")
+    return {"ok": True}
+
+
+@app.patch("/accounts/{account_id}", dependencies=[Depends(require_key)])
+def update_account(account_id: str, body: AccountUpdate) -> dict[str, Any]:
+    account = vault.get_account(account_id)
+    if not account:
+        raise HTTPException(status_code=404, detail="account_not_found")
+    if body.label is not None or body.enabled is not None:
+        vault.update_meta(account_id, label=body.label, enabled=body.enabled)
+    if body.clear_proxy:
+        vault.set_proxy(account_id, None)
+    elif body.proxy is not None:
+        vault.set_proxy(account_id, body.proxy)
+    return {"ok": True, "account": vault.public(vault.get_account(account_id) or account)}
+
+
+@app.post("/accounts/{account_id}/probe", dependencies=[Depends(require_key)])
+def probe_account(account_id: str) -> dict[str, Any]:
+    account = vault.get_account(account_id)
+    if not account:
+        raise HTTPException(status_code=404, detail="account_not_found")
+    if MODE != "playwright":
+        raise HTTPException(status_code=400, detail="probe_requires_playwright_mode")
+    sealed = vault.unseal(account)
+    try:
+        result = client.probe(account, sealed)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    return {"ok": True, "probe": result}
+
+
+@app.post("/accounts/{account_id}/renew", dependencies=[Depends(require_key)])
+def renew_account(account_id: str) -> dict[str, Any]:
+    account = vault.get_account(account_id)
+    if not account:
+        raise HTTPException(status_code=404, detail="account_not_found")
+    try:
+        sealed = vault.unseal(account)
+        res = renew_session(sealed, wake_vm=True)
+    except MuseAuthError as e:
+        raise HTTPException(status_code=401, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=str(e))
+    if res.get("cookies"):
+        vault.update_cookies(account_id, res["cookies"], res.get("cookies_exp"))
+    return {
+        "ok": bool(res.get("ok")),
+        "status": res.get("status"),
+        "vm_id": res.get("vm_id"),
+        "vm_state": res.get("vm_state"),
+        "wake_requested": res.get("wake_requested"),
+        "cookies_changed": bool(res.get("changed")),
+        "account": vault.public(vault.get_account(account_id) or account),
+    }
+
+
+@app.post("/accounts/renew", dependencies=[Depends(require_key)])
+def renew_all_accounts() -> dict[str, Any]:
+    results = []
+    for account in vault.list_accounts():
+        raw = vault.get_account(account["id"])
+        if not raw:
+            continue
+        try:
+            sealed = vault.unseal(raw)
+            res = renew_session(sealed, wake_vm=True)
+            if res.get("cookies"):
+                vault.update_cookies(raw["id"], res["cookies"], res.get("cookies_exp"))
+            results.append({"id": raw["id"], "ok": bool(res.get("ok")),
+                            "status": res.get("status"), "vm_state": res.get("vm_state")})
+        except Exception as e:  # noqa: BLE001
+            results.append({"id": raw["id"], "ok": False, "error": str(e)})
+    return {"ok": True, "results": results}
+
+
+@app.get("/accounts/{account_id}/quota", dependencies=[Depends(require_key)])
+def account_quota(account_id: str) -> dict[str, Any]:
+    account = vault.get_account(account_id)
+    if not account:
+        raise HTTPException(status_code=404, detail="account_not_found")
+    if MODE != "playwright":
+        raise HTTPException(status_code=400, detail="quota_requires_playwright_mode")
+    acc = POOL.acquire(account_id, timeout=60)
+    if not acc:
+        raise HTTPException(status_code=409, detail="account_busy")
+    try:
+        sealed = vault.unseal(acc)
+        quota = client.quota(acc, sealed)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail="quota_error: " + str(e))
+    finally:
+        POOL.release(account_id)
+    if quota.get("found"):
+        vault.set_quota(account_id, quota)
+    return {"ok": bool(quota.get("found")), "quota": quota}
+
+
+@app.get("/v1/models")
+def models() -> dict[str, Any]:
+    return {
+        "object": "list",
+        "data": [
+            {
+                "id": "muse-spark",
+                "object": "model",
+                "created": 0,
+                "owned_by": "muse",
+            },
+            {
+                "id": "muse-image",
+                "object": "model",
+                "created": 0,
+                "owned_by": "muse",
+            },
+            {
+                "id": "muse-video",
+                "object": "model",
+                "created": 0,
+                "owned_by": "muse",
+            },
+        ],
+    }
+
+
+@app.post("/v1/chat/completions", dependencies=[Depends(require_key)])
+def chat_completions(req: ChatRequest):
+    prompt = prompt_from(req.messages)
+    if not prompt:
+        raise HTTPException(status_code=400, detail="empty_prompt")
+
+    model = "muse-spark"
+    cid = "chatcmpl-" + uuid.uuid4().hex[:24]
+    created = int(time.time())
+
+    if req.stream:
+        try:
+            account = _acquire_working(req.account_id)
+        except MuseAuthError as e:
+            raise HTTPException(status_code=401, detail=str(e))
+
+        def generate():
+            try:
+                yield _sse({
+                    "id": cid, "object": "chat.completion.chunk", "created": created,
+                    "model": model,
+                    "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
+                })
+                for delta in client.stream(account, prompt):
+                    yield _sse({
+                        "id": cid, "object": "chat.completion.chunk", "created": created,
+                        "model": model,
+                        "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}],
+                    })
+                result = getattr(client, "last_result", None)
+                if result:
+                    _persist_result_cookies(account["id"], result)
+                vault.mark(account["id"], True, "")
+                vault.touch(account)
+                yield _sse({
+                    "id": cid, "object": "chat.completion.chunk", "created": created,
+                    "model": model,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                })
+                yield "data: [DONE]\n\n"
+            except Exception as e:  # noqa: BLE001
+                vault.mark(account["id"], False, str(e)[:200])
+                yield _sse({"error": {"message": str(e), "type": "server_error", "code": 502}})
+                yield "data: [DONE]\n\n"
+            finally:
+                POOL.release(account["id"])
+
+        return StreamingResponse(
+            generate(), media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    try:
+        result = _run_with_failover(lambda a: client.complete(a, prompt), req.account_id)
+    except MuseAuthError as e:
+        raise HTTPException(status_code=401, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail="muse_client_error: " + str(e))
+
+    text = result.get("text", "")
+    usage = result.get("usage") or {
+        "prompt_tokens": max(1, len(prompt.split())),
+        "completion_tokens": max(1, len(text.split())),
+        "total_tokens": max(2, len(prompt.split()) + len(text.split())),
+    }
+    return {
+        "id": cid,
+        "object": "chat.completion",
+        "created": created,
+        "model": req.model or model,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": text},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": usage,
+    }
+
+
+def _responses_prompt(req: ResponsesRequest) -> str:
+    messages: list[ChatMessage] = []
+    if req.instructions:
+        messages.append(ChatMessage(role="system", content=req.instructions))
+    inp = req.input
+    if isinstance(inp, str):
+        messages.append(ChatMessage(role="user", content=inp))
+    elif isinstance(inp, list):
+        for item in inp:
+            if isinstance(item, str):
+                messages.append(ChatMessage(role="user", content=item))
+                continue
+            if not isinstance(item, dict):
+                continue
+            if item.get("role"):
+                messages.append(ChatMessage(role=item["role"], content=item.get("content")))
+            elif item.get("type") == "input_text":
+                messages.append(ChatMessage(role="user", content=item.get("text")))
+            elif item.get("type") == "function_call_output":
+                messages.append(ChatMessage(
+                    role="user",
+                    content="Resultado da ferramenta:\n" + str(item.get("output") or ""),
+                ))
+    return prompt_from(messages)
+
+
+def _anthropic_prompt(req: AnthropicRequest) -> str:
+    messages: list[ChatMessage] = []
+    system = req.system
+    if isinstance(system, list):
+        system = "\n".join(
+            str(b.get("text", "")) for b in system
+            if isinstance(b, dict) and b.get("text")
+        )
+    if system:
+        messages.append(ChatMessage(role="system", content=str(system)))
+    for m in req.messages:
+        role = str(m.get("role") or "user")
+        content = m.get("content")
+        if isinstance(content, list):
+            texts = []
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") in (None, "text"):
+                    texts.append(str(block.get("text") or ""))
+                elif block.get("type") == "tool_result":
+                    texts.append("Resultado da ferramenta:\n" + str(block.get("content") or ""))
+            content = "\n".join(texts)
+        messages.append(ChatMessage(role=role, content=content))
+    return prompt_from(messages)
+
+
+def _responses_object(cid: str, model: str, text: str, usage: dict[str, int]) -> dict[str, Any]:
+    return {
+        "id": cid,
+        "object": "response",
+        "created_at": int(time.time()),
+        "status": "completed",
+        "model": model,
+        "output": [{
+            "type": "message",
+            "id": "msg_" + cid.split("_", 1)[-1],
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": text, "annotations": []}],
+        }],
+        "usage": {
+            "input_tokens": usage["prompt_tokens"],
+            "output_tokens": usage["completion_tokens"],
+            "total_tokens": usage["total_tokens"],
+        },
+    }
+
+
+@app.post("/v1/responses", dependencies=[Depends(require_key)])
+def responses_api(req: ResponsesRequest):
+    prompt = _responses_prompt(req)
+    if not prompt:
+        raise HTTPException(status_code=400, detail="input_empty")
+    model = "muse-spark"
+    cid = "resp_" + uuid.uuid4().hex[:24]
+
+    if req.stream:
+        try:
+            account = _acquire_working(req.account_id)
+        except MuseAuthError as e:
+            raise HTTPException(status_code=401, detail=str(e))
+
+        def generate():
+            item_id = "msg_" + cid.split("_", 1)[-1]
+            text = ""
+            try:
+                yield "event: response.created\ndata: " + json.dumps(
+                    {"type": "response.created", "response": {
+                        "id": cid, "object": "response", "status": "in_progress",
+                        "model": model, "output": []}}, ensure_ascii=False) + "\n\n"
+                yield "event: response.output_item.added\ndata: " + json.dumps(
+                    {"type": "response.output_item.added", "output_index": 0, "item": {
+                        "type": "message", "id": item_id, "status": "in_progress",
+                        "role": "assistant", "content": []}}, ensure_ascii=False) + "\n\n"
+                yield "event: response.content_part.added\ndata: " + json.dumps(
+                    {"type": "response.content_part.added", "item_id": item_id,
+                     "output_index": 0, "content_index": 0,
+                     "part": {"type": "output_text", "text": "", "annotations": []}},
+                    ensure_ascii=False) + "\n\n"
+                for delta in client.stream(account, prompt):
+                    text += delta
+                    yield "event: response.output_text.delta\ndata: " + json.dumps(
+                        {"type": "response.output_text.delta", "item_id": item_id,
+                         "output_index": 0, "content_index": 0, "delta": delta},
+                        ensure_ascii=False) + "\n\n"
+                result = getattr(client, "last_result", None) or {}
+                _persist_result_cookies(account["id"], result)
+                vault.mark(account["id"], True, "")
+                vault.touch(account)
+                yield "event: response.output_text.done\ndata: " + json.dumps(
+                    {"type": "response.output_text.done", "item_id": item_id,
+                     "output_index": 0, "content_index": 0, "text": text},
+                    ensure_ascii=False) + "\n\n"
+                usage = result.get("usage") or {}
+                final = _responses_object(cid, model, text, {
+                    "prompt_tokens": usage.get("prompt_tokens", 0),
+                    "completion_tokens": usage.get("completion_tokens", 0),
+                    "total_tokens": usage.get("total_tokens", 0),
+                })
+                yield "event: response.completed\ndata: " + json.dumps(
+                    {"type": "response.completed", "response": final},
+                    ensure_ascii=False) + "\n\n"
+            except Exception as e:  # noqa: BLE001
+                vault.mark(account["id"], False, str(e)[:200])
+                yield "event: error\ndata: " + json.dumps(
+                    {"type": "error", "message": str(e)}) + "\n\n"
+            finally:
+                POOL.release(account["id"])
+
+        return StreamingResponse(generate(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    try:
+        result = _run_with_failover(lambda a: client.complete(a, prompt), req.account_id)
+    except MuseAuthError as e:
+        raise HTTPException(status_code=401, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail="muse_client_error: " + str(e))
+    text = result.get("text", "")
+    usage = result.get("usage") or {}
+    return _responses_object(cid, model, text, {
+        "prompt_tokens": usage.get("prompt_tokens", 0),
+        "completion_tokens": usage.get("completion_tokens", 0),
+        "total_tokens": usage.get("total_tokens", 0),
+    })
+
+
+@app.post("/v1/messages", dependencies=[Depends(require_anthropic_key)])
+def anthropic_messages(req: AnthropicRequest):
+    prompt = _anthropic_prompt(req)
+    if not prompt:
+        raise HTTPException(status_code=400, detail="messages_empty")
+    model = "muse-spark"
+    cid = "msg_" + uuid.uuid4().hex[:24]
+
+    if req.stream:
+        try:
+            account = _acquire_working(req.account_id)
+        except MuseAuthError as e:
+            raise HTTPException(status_code=401, detail=str(e))
+
+        def generate():
+            text = ""
+            try:
+                yield "event: message_start\ndata: " + json.dumps({
+                    "type": "message_start",
+                    "message": {"id": cid, "type": "message", "role": "assistant",
+                                "model": model, "content": [], "stop_reason": None,
+                                "stop_sequence": None,
+                                "usage": {"input_tokens": 0, "output_tokens": 0}},
+                }, ensure_ascii=False) + "\n\n"
+                yield "event: content_block_start\ndata: " + json.dumps({
+                    "type": "content_block_start", "index": 0,
+                    "content_block": {"type": "text", "text": ""},
+                }, ensure_ascii=False) + "\n\n"
+                for delta in client.stream(account, prompt):
+                    text += delta
+                    yield "event: content_block_delta\ndata: " + json.dumps({
+                        "type": "content_block_delta", "index": 0,
+                        "delta": {"type": "text_delta", "text": delta},
+                    }, ensure_ascii=False) + "\n\n"
+                result = getattr(client, "last_result", None) or {}
+                _persist_result_cookies(account["id"], result)
+                vault.mark(account["id"], True, "")
+                vault.touch(account)
+                yield "event: content_block_stop\ndata: " + json.dumps({
+                    "type": "content_block_stop", "index": 0}, ensure_ascii=False) + "\n\n"
+                usage = result.get("usage") or {}
+                yield "event: message_delta\ndata: " + json.dumps({
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                    "usage": {"output_tokens": usage.get("completion_tokens", 0)},
+                }, ensure_ascii=False) + "\n\n"
+                yield "event: message_stop\ndata: " + json.dumps(
+                    {"type": "message_stop"}, ensure_ascii=False) + "\n\n"
+            except Exception as e:  # noqa: BLE001
+                vault.mark(account["id"], False, str(e)[:200])
+                yield "event: error\ndata: " + json.dumps(
+                    {"type": "error", "error": {"type": "api_error", "message": str(e)}},
+                    ensure_ascii=False) + "\n\n"
+            finally:
+                POOL.release(account["id"])
+
+        return StreamingResponse(generate(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    try:
+        result = _run_with_failover(lambda a: client.complete(a, prompt), req.account_id)
+    except MuseAuthError as e:
+        raise HTTPException(status_code=401, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail="muse_client_error: " + str(e))
+    text = result.get("text", "")
+    usage = result.get("usage") or {}
+    return {
+        "id": cid,
+        "type": "message",
+        "role": "assistant",
+        "model": req.model or model,
+        "content": [{"type": "text", "text": text}],
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": {
+            "input_tokens": usage.get("prompt_tokens", 0),
+            "output_tokens": usage.get("completion_tokens", 0),
+        },
+    }
+
+
+PUBLIC_BASE = os.environ.get("MUSE_ROUTER_PUBLIC_BASE", "http://127.0.0.1:8787").rstrip("/")
+TASKS_FILE = Path(__file__).resolve().parent / "data" / "tasks.json"
+TASKS: dict[str, dict[str, Any]] = {}
+TASKS_LOCK = threading.Lock()
+
+
+def _load_tasks() -> None:
+    try:
+        if TASKS_FILE.exists():
+            TASKS.update(json.loads(TASKS_FILE.read_text(encoding="utf-8")))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _save_tasks() -> None:
+    try:
+        TASKS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = TASKS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(TASKS, ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.replace(TASKS_FILE)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+_load_tasks()
+
+
+def _media_url(name: str) -> str:
+    return f"{PUBLIC_BASE}/v1/media/{name}"
+
+
+def _reference_list(req) -> list[Any]:
+    refs: list[Any] = []
+    if req.images is not None:
+        if not isinstance(req.images, list):
+            raise HTTPException(status_code=400, detail="images deve ser um array")
+        refs.extend(req.images)
+    for legacy in (req.reference_image, req.image):
+        if legacy:
+            if refs:
+                raise HTTPException(status_code=400, detail="use images OU reference_image, não ambos")
+            refs.append(legacy)
+    if len(refs) > MAX_REFS:
+        raise HTTPException(status_code=400, detail=f"no máximo {MAX_REFS} referências")
+    return refs
+
+
+def _aspect_sentence(value: str | None) -> str:
+    v = (value or "").strip().lower()
+    if any(k in v for k in ("9:16", "9/16", "portrait", "vertical", "retrato", "720x1280", "1080x1920")):
+        return "Proporção 9:16 vertical (retrato), preenchendo a tela, sem barras pretas."
+    if any(k in v for k in ("16:9", "16/9", "landscape", "horizontal", "paisagem", "1280x720", "1920x1080")):
+        return "Proporção 16:9 horizontal (paisagem)."
+    if any(k in v for k in ("1:1", "square", "quadrada", "1024x1024")):
+        return "Proporção 1:1 quadrada."
+    if any(k in v for k in ("4:3", "4/3")):
+        return "Proporção 4:3."
+    if any(k in v for k in ("3:4", "3/4")):
+        return "Proporção 3:4 vertical."
+    if value:
+        return f"Proporção {value}."
+    return ""
+
+
+def _build_image_prompt(req: ImageRequest, has_refs: bool) -> str:
+    parts = []
+    if has_refs:
+        parts.append(
+            "Use somente as imagens de referência anexadas nesta mensagem para criar ou editar a imagem."
+        )
+    else:
+        parts.append(
+            "Crie uma imagem totalmente nova a partir da descrição abaixo. "
+            "Não use imagens do histórico nem peça arquivos ao usuário."
+        )
+    parts.append(req.prompt.strip())
+    aspect = _aspect_sentence(req.aspect_ratio or req.size)
+    if aspect:
+        parts.append(aspect)
+    return "\n".join(p for p in parts if p)
+
+
+def _build_video_prompt(req: VideoRequest, has_refs: bool) -> str:
+    parts = [f"Gere um vídeo de {req.duration or 6} segundos."]
+    if has_refs:
+        parts.append(
+            "Use somente a(s) imagem(ns) de referência anexada(s) nesta mensagem; "
+            "se houver mais de uma, a primeira é o quadro inicial."
+        )
+    else:
+        parts.append(
+            "Crie um vídeo totalmente novo a partir da descrição abaixo. "
+            "Não use imagens do histórico nem peça arquivos ao usuário."
+        )
+    parts.append(req.prompt.strip())
+    aspect = _aspect_sentence(req.aspect_ratio or req.size)
+    if aspect:
+        parts.append(aspect)
+    if req.resolution:
+        parts.append(f"Qualidade: {req.resolution}.")
+    return "\n".join(p for p in parts if p)
+
+
+def _image_response(req: ImageRequest, res: dict[str, Any]) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "revised_prompt": req.prompt,
+        "url": _media_url(res["filename"]),
+        "kind": res.get("kind") or "image",
+        "bytes": res.get("size"),
+        "width": res.get("w"),
+        "height": res.get("h"),
+    }
+    if req.response_format == "b64_json":
+        item["b64_json"] = base64.b64encode(Path(res["path"]).read_bytes()).decode("ascii")
+        item.pop("url", None)
+    return {"created": int(time.time()), "data": [item]}
+
+
+def _run_media(prompt: str, kind: str, timeout: int, refs: list[Any],
+               account_id: str | None) -> dict[str, Any]:
+    try:
+        return _run_with_failover(
+            lambda acc: client.generate(
+                acc, prompt, expect=kind, references=refs, timeout=timeout,
+            ),
+            account_id,
+        )
+    except MuseAuthError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail="muse_media_error: " + str(exc)) from exc
+
+
+@app.post("/v1/images/generations", dependencies=[Depends(require_key)])
+def images_generations(req: ImageRequest):
+    if not req.prompt.strip():
+        raise HTTPException(status_code=400, detail="prompt_empty")
+    refs = _reference_list(req)
+    prompt = _build_image_prompt(req, bool(refs))
+    timeout = int(req.timeout or 240)
+    data = []
+    for _ in range(max(1, min(req.n, 4))):
+        res = _run_media(prompt, "image", timeout, refs, req.account_id)
+        data.append(_image_response(req, res)["data"][0])
+    return {"created": int(time.time()), "data": data}
+
+
+def _create_image_task(req: ImageRequest, prompt: str, refs: list[Any]) -> dict[str, Any]:
+    task_id = "task_" + uuid.uuid4().hex[:20]
+    task = {
+        "id": task_id,
+        "task_id": task_id,
+        "object": "image.task",
+        "kind": "image",
+        "status": "queued",
+        "progress": 0,
+        "created_at": int(time.time()),
+        "updated_at": int(time.time()),
+        "prompt": req.prompt,
+    }
+    with TASKS_LOCK:
+        TASKS[task_id] = task
+        _save_tasks()
+
+    def worker():
+        with TASKS_LOCK:
+            TASKS[task_id].update(status="processing", progress=15, updated_at=int(time.time()))
+            _save_tasks()
+        try:
+            res = _run_media(prompt, "image", int(req.timeout or 240), refs, req.account_id)
+            item = _image_response(req, res)["data"][0]
+            with TASKS_LOCK:
+                TASKS[task_id].update(
+                    status="completed", progress=100, updated_at=int(time.time()),
+                    result=item, data=[item],
+                )
+                _save_tasks()
+        except Exception as exc:  # noqa: BLE001
+            with TASKS_LOCK:
+                TASKS[task_id].update(
+                    status="failed", updated_at=int(time.time()), error=str(exc),
+                )
+                _save_tasks()
+
+    threading.Thread(target=worker, daemon=True).start()
+    return task
+
+
+@app.post("/v1/images/tasks", dependencies=[Depends(require_key)], status_code=202)
+def create_image_task(req: ImageRequest):
+    if not req.prompt.strip():
+        raise HTTPException(status_code=400, detail="prompt_empty")
+    refs = _reference_list(req)
+    prompt = _build_image_prompt(req, bool(refs))
+    task = _create_image_task(req, prompt, refs)
+    return {k: task[k] for k in ("id", "task_id", "object", "status", "progress", "created_at")}
+
+
+@app.get("/v1/images/tasks/{task_id}", dependencies=[Depends(require_key)])
+def get_image_task(task_id: str):
+    with TASKS_LOCK:
+        task = TASKS.get(task_id)
+        if not task or task.get("kind") != "image":
+            raise HTTPException(status_code=404, detail="task_not_found")
+        out = dict(task)
+    if out.get("status") == "completed":
+        out["progress"] = 100
+    return out
+
+
+@app.post("/v1/images/edits", dependencies=[Depends(require_key)])
+async def images_edits(request: Request):
+    content_type = request.headers.get("content-type", "").lower()
+    prompt = ""
+    model = "muse-image"
+    size = None
+    aspect_ratio = None
+    response_format = "url"
+    timeout = None
+    account_id = None
+    refs: list[Any] = []
+
+    if "multipart/form-data" in content_type:
+        form = await request.form(max_files=MAX_REFS, max_fields=20)
+        prompt = str(form.get("prompt") or "")
+        model = str(form.get("model") or "muse-image")
+        size = form.get("size")
+        aspect_ratio = form.get("aspect_ratio")
+        response_format = str(form.get("response_format") or "url")
+        account_id = form.get("account_id")
+        try:
+            timeout = int(form.get("timeout")) if form.get("timeout") else None
+        except (TypeError, ValueError):
+            timeout = None
+        for name in ("image", "image[]"):
+            for upload in form.getlist(name):
+                if hasattr(upload, "read"):
+                    content = await upload.read()
+                    mime = (getattr(upload, "content_type", "") or "image/png").split(";")[0]
+                    refs.append(f"data:{mime};base64,{base64.b64encode(content).decode('ascii')}")
+                elif isinstance(upload, str) and upload.strip():
+                    refs.append(upload.strip())
+    else:
+        body = await request.json()
+        prompt = str(body.get("prompt") or "")
+        model = str(body.get("model") or "muse-image")
+        size = body.get("size")
+        aspect_ratio = body.get("aspect_ratio")
+        response_format = str(body.get("response_format") or "url")
+        timeout = body.get("timeout")
+        account_id = body.get("account_id")
+        raw = body.get("images")
+        if raw is not None:
+            if not isinstance(raw, list):
+                raise HTTPException(status_code=400, detail="images deve ser um array")
+            refs.extend(raw)
+        for legacy in (body.get("reference_image"), body.get("image")):
+            if legacy:
+                refs.append(legacy)
+
+    if len(refs) > MAX_REFS:
+        raise HTTPException(status_code=400, detail=f"no máximo {MAX_REFS} referências")
+    if not refs:
+        raise HTTPException(status_code=400, detail="imagem de referência obrigatória")
+    if not prompt.strip():
+        prompt = "Use a imagem de referência para criar uma nova imagem."
+
+    req = ImageRequest(
+        prompt=prompt, model=model, size=size, aspect_ratio=aspect_ratio,
+        response_format=response_format, timeout=timeout, account_id=account_id,
+    )
+    res = await asyncio.to_thread(
+        _run_media, _build_image_prompt(req, True), "image",
+        int(timeout or 240), refs, account_id,
+    )
+    return _image_response(req, res)
+
+
+def _create_video_task(prompt: str, refs: list[Any], timeout: int,
+                       account_id: str | None) -> dict[str, Any]:
+    task_id = "task_" + uuid.uuid4().hex[:20]
+    task = {
+        "id": task_id,
+        "task_id": task_id,
+        "object": "video.task",
+        "kind": "video",
+        "status": "queued",
+        "progress": 0,
+        "created_at": int(time.time()),
+        "updated_at": int(time.time()),
+        "prompt": prompt,
+    }
+    with TASKS_LOCK:
+        TASKS[task_id] = task
+        _save_tasks()
+
+    def worker():
+        with TASKS_LOCK:
+            TASKS[task_id].update(status="processing", progress=15, updated_at=int(time.time()))
+            _save_tasks()
+        try:
+            res = _run_media(prompt, "video", timeout, refs, account_id)
+            url = _media_url(res["filename"])
+            with TASKS_LOCK:
+                TASKS[task_id].update(
+                    status="completed", progress=100, updated_at=int(time.time()),
+                    url=url, video={"url": url},
+                    result={"url": url, "filename": res["filename"],
+                            "bytes": res["size"], "kind": res["kind"],
+                            "width": res.get("w"), "height": res.get("h")},
+                )
+                _save_tasks()
+        except Exception as exc:  # noqa: BLE001
+            with TASKS_LOCK:
+                TASKS[task_id].update(
+                    status="failed", updated_at=int(time.time()), error=str(exc),
+                )
+                _save_tasks()
+
+    threading.Thread(target=worker, daemon=True).start()
+    return task
+
+
+@app.post("/v1/videos", dependencies=[Depends(require_key)])
+@app.post("/v1/videos/generations", dependencies=[Depends(require_key)])
+def create_video(req: VideoRequest):
+    if not req.prompt.strip():
+        raise HTTPException(status_code=400, detail="prompt_empty")
+    refs = _reference_list(req)
+    prompt = _build_video_prompt(req, bool(refs))
+    task = _create_video_task(prompt, refs, int(req.timeout or 600), req.account_id)
+    return {k: task[k] for k in ("id", "task_id", "object", "status", "progress", "created_at")}
+
+
+@app.get("/v1/videos/{task_id}", dependencies=[Depends(require_key)])
+@app.get("/v1/videos/generations/{task_id}", dependencies=[Depends(require_key)])
+def get_video(task_id: str):
+    with TASKS_LOCK:
+        task = TASKS.get(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail="task_not_found")
+        out = dict(task)
+    if out.get("status") == "completed":
+        out["progress"] = 100
+        url = out.get("url") or (out.get("result") or {}).get("url")
+        if url:
+            out["url"] = url
+            out.setdefault("video", {"url": url})
+    return out
+
+
+@app.get("/v1/videos/{task_id}/content", dependencies=[Depends(require_key)])
+@app.head("/v1/videos/{task_id}/content", dependencies=[Depends(require_key)])
+def get_video_content(task_id: str):
+    with TASKS_LOCK:
+        task = TASKS.get(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail="task_not_found")
+        result = dict(task.get("result") or {})
+    name = os.path.basename(str(result.get("filename") or ""))
+    path = MEDIA_DIR / name if name else None
+    if not path or not path.is_file():
+        raise HTTPException(status_code=404, detail="video_not_ready")
+    return FileResponse(path, media_type="video/mp4", filename=name,
+                        headers={"Cache-Control": "private, no-store"})
+
+
+@app.get("/v1/media/{name}")
+def get_media(name: str):
+    import mimetypes
+
+    safe = os.path.basename(name)
+    path = MEDIA_DIR / safe
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="media_not_found")
+    media_type = mimetypes.guess_type(safe)[0]
+    if not media_type or media_type == "application/octet-stream":
+        media_type = {
+            ".webp": "image/webp", ".png": "image/png", ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg", ".gif": "image/gif", ".avif": "image/avif",
+            ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime",
+            ".mp3": "audio/mpeg", ".wav": "audio/wav", ".ogg": "audio/ogg",
+        }.get(path.suffix.lower(), "application/octet-stream")
+    return FileResponse(path, media_type=media_type,
+                        headers={"Cache-Control": "private, max-age=3600"})
+
+
+ADMIN_HTML = Path(__file__).resolve().parent / "admin.html"
+
+
+@app.get("/admin", response_class=HTMLResponse)
+def admin_page():
+    try:
+        return ADMIN_HTML.read_text(encoding="utf-8")
+    except OSError:
+        return HTMLResponse("<h1>admin.html não encontrado</h1>", status_code=500)
+
+
+@app.get("/admin/status", dependencies=[Depends(require_key)])
+def admin_status() -> dict[str, Any]:
+    media = []
+    try:
+        files = [p for p in MEDIA_DIR.glob("*") if p.is_file()]
+        files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        for p in files[:60]:
+            media.append({
+                "name": p.name,
+                "bytes": p.stat().st_size,
+                "mtime": int(p.stat().st_mtime),
+                "url": _media_url(p.name),
+            })
+    except Exception:  # noqa: BLE001
+        pass
+    with TASKS_LOCK:
+        tasks = sorted(
+            TASKS.values(), key=lambda t: t.get("created_at") or 0, reverse=True,
+        )[:30]
+    return {
+        "ok": True,
+        "version": VERSION,
+        "mode": MODE,
+        "accounts": vault.list_accounts(),
+        "tasks": tasks,
+        "media": media,
+    }
+
+
+async def _keepalive_loop() -> None:
+    """Renova sessões perto do vencimento sem abrir navegador."""
+    await asyncio.sleep(5)
+    while True:
+        try:
+            now = time.time()
+            for account in vault.list_accounts():
+                exp = account.get("expires_at") or 0
+                last = account.get("last_keepalive_at") or 0
+                if exp and exp - now < 36 * 3600 and now - last > 6 * 3600:
+                    raw = vault.get_account(account["id"])
+                    if raw:
+                        try:
+                            await asyncio.to_thread(_renew_account, raw, True)
+                        except Exception:  # noqa: BLE001
+                            pass
+        except Exception:  # noqa: BLE001
+            pass
+        await asyncio.sleep(max(60, KEEPALIVE_INTERVAL))
+
+
+@app.on_event("startup")
+async def _startup() -> None:
+    asyncio.create_task(_keepalive_loop())
+
+
+@app.on_event("shutdown")
+def _shutdown() -> None:
+    try:
+        client.close()
+    except Exception:  # noqa: BLE001
+        pass

@@ -1,0 +1,368 @@
+# Muse Router
+
+API local no estilo OpenAI para o **muse.ai**, usando a sessão importada pela extensão **Muse Router Connector**.
+
+```text
+Extensão (cookies HttpOnly) → POST /connect/muse/cookie → cofre criptografado
+Cliente (OpenAI SDK/curl)  → POST /v1/chat/completions → muse.ai (Playwright headless)
+```
+
+## Estrutura
+
+```text
+museai-router/
+  app.py, muse_client.py, vault.py, admin.html
+  requirements.txt
+  extension/        # extensão Chrome "Muse Router Connector"
+  data/             # cofre, cookies e mídia gerada (NÃO versionado)
+```
+
+---
+
+## Status
+
+| Parte | Estado |
+|---|---|
+| Receber cookies da extensão | ✅ pronto |
+| Cofre criptografado (Fernet) | ✅ pronto |
+| Renovação de sessão via `/api/session` (sem navegador) | ✅ pronto |
+| `GET /health`, `GET /accounts` | ✅ pronto |
+| `GET /v1/models` | ✅ pronto |
+| `POST /v1/chat/completions` (normal + SSE) | ✅ funcionando com o muse.ai real |
+| `POST /v1/responses` (Codex) | ✅ texto |
+| `POST /v1/messages` (Claude/Anthropic) | ✅ texto |
+| `POST /v1/images/generations` + `/v1/images/edits` | ✅ imagem em 1600px |
+| `POST /v1/images/tasks` (assíncrono) | ✅ fila + polling |
+| `POST /v1/videos` + polling + `/content` | ✅ vídeo real |
+| Streaming real (deltas do DOM) | ✅ chat, responses e messages |
+| Multi-conta + failover + proxy por conta | ✅ |
+| Painel admin | ✅ `/admin` |
+| Leitura de quota do muse.ai | ✅ `/accounts/{id}/quota` |
+| Cliente Playwright (página quente por conta) | ✅ funcionando |
+
+No modo `mock`, a API responde `"[mock:...] Recebi: ..."` para você testar o fluxo inteiro sem o muse.ai.
+
+> Parte da lógica foi adaptada do projeto MIT **muse2api** (https://github.com/czg86389-hub/muse2api): renovação via `/api/session`, envio pelo botão real do composer, captura por `hatch-agent-bubble-bg`, polling com Stop, anexos e abertura do viewer para pegar a imagem original.
+
+---
+
+## 1. Instalar
+
+```powershell
+cd museai-router
+python -m pip install -r requirements.txt
+```
+
+O Playwright já está instalado nesta máquina. Se precisar:
+
+```powershell
+python -m playwright install chromium
+```
+
+---
+
+## 2. Rodar
+
+### Modo mock (teste da API)
+
+```powershell
+$env:MUSE_ROUTER_MODE="mock"
+python -m uvicorn app:app --host 127.0.0.1 --port 8787
+```
+
+### Modo Playwright (muse.ai real)
+
+```powershell
+$env:MUSE_ROUTER_MODE="playwright"
+python -m uvicorn app:app --host 127.0.0.1 --port 8787
+```
+
+### Com API key
+
+```powershell
+$env:MUSE_ROUTER_API_KEY="sk-local-sua-chave"
+python -m uvicorn app:app --host 127.0.0.1 --port 8787
+```
+
+A extensão tem o campo **API key do router (opcional)**; use a mesma.
+
+---
+
+## 3. Conectar a extensão
+
+1. Rode o router em `http://127.0.0.1:8787`.
+2. No popup da extensão, confirme a URL do router.
+3. **Testar** → online.
+4. **Ler cookies** → sessão encontrada.
+5. **Conectar** → o router grava a conta no cofre.
+6. Confira:
+
+```powershell
+curl http://127.0.0.1:8787/health
+curl http://127.0.0.1:8787/accounts
+```
+
+---
+
+## 4. Testar a API
+
+### Health
+
+```powershell
+curl http://127.0.0.1:8787/health
+```
+
+### Listar contas
+
+```powershell
+curl http://127.0.0.1:8787/accounts
+```
+
+### Chat completions
+
+```powershell
+curl -X POST http://127.0.0.1:8787/v1/chat/completions `
+  -H "Content-Type: application/json" `
+  -d '{\"model\":\"muse-spark\",\"messages\":[{\"role\":\"user\",\"content\":\"Responda apenas: teste ok\"}]}'
+```
+
+Resposta (real):
+
+```json
+{
+  "id": "chatcmpl-...",
+  "object": "chat.completion",
+  "choices": [
+    { "message": { "role": "assistant", "content": "teste ok" } }
+  ],
+  "usage": { "prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7 }
+}
+```
+
+### Streaming (SSE)
+
+```powershell
+curl -N -X POST http://127.0.0.1:8787/v1/chat/completions `
+  -H "Content-Type: application/json" `
+  -d '{\"model\":\"muse-spark\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Conte uma frase sobre FastAPI\"}]}'
+```
+
+O `usage` é estimado (o muse.ai não devolve contagem de tokens).
+
+### Renovar sessão
+
+```powershell
+curl -X POST http://127.0.0.1:8787/accounts/acc_xxx/renew
+curl -X POST http://127.0.0.1:8787/accounts/renew
+```
+
+O router também renova sozinho em background quando a conta está a menos de 36h de vencer.
+
+### Codex (`/v1/responses`)
+
+```powershell
+curl -X POST http://127.0.0.1:8787/v1/responses `
+  -H "Content-Type: application/json" `
+  -d '{\"model\":\"muse-spark\",\"input\":\"Explique o que é FastAPI em uma frase\"}'
+```
+
+Aceita `input` como texto ou lista de itens, `instructions` como system prompt e `stream: true` com os eventos `response.*`.
+
+### Claude/Anthropic (`/v1/messages`)
+
+```powershell
+curl -X POST http://127.0.0.1:8787/v1/messages `
+  -H "x-api-key: SUA_CHAVE" `
+  -H "Content-Type: application/json" `
+  -d '{\"model\":\"claude-sonnet-4\",\"max_tokens\":200,\"messages\":[{\"role\":\"user\",\"content\":\"Olá\"}]}'
+```
+
+Aceita `x-api-key` ou `Authorization: Bearer`. Também suporta `stream: true` (`message_start`, `content_block_delta`, `message_stop`).
+
+### Imagens (`/v1/images/generations`)
+
+```powershell
+curl -X POST http://127.0.0.1:8787/v1/images/generations `
+  -H "Content-Type: application/json" `
+  -d '{\"model\":\"muse-image\",\"prompt\":\"Um cubo azul minimalista\",\"size\":\"1:1\"}'
+```
+
+Resposta:
+
+```json
+{"created":1796876241,"data":[{"url":"http://127.0.0.1:8787/v1/media/....webp","kind":"image","width":1600,"height":1600}]}
+```
+
+- `size`/`aspect_ratio`: `1:1`, `16:9`, `9:16`, `4:3`, `3:4`.
+- `response_format: "b64_json"` devolve base64 em vez de URL.
+- `images`: lista de URLs, data URLs ou base64 para edição/estilo (até 10, 40 MiB cada).
+- O router abre o viewer do muse.ai para pegar a imagem original (1600px), não o thumbnail de 498px.
+
+### Edição de imagem (`/v1/images/edits`)
+
+```powershell
+curl -X POST http://127.0.0.1:8787/v1/images/edits `
+  -F "prompt=Transforme o quadrado em um círculo vermelho" `
+  -F "image=@test_ref.png"
+```
+
+Também aceita JSON com `images`.
+
+### Vídeos (`/v1/videos`)
+
+```powershell
+curl -X POST http://127.0.0.1:8787/v1/videos `
+  -H "Content-Type: application/json" `
+  -d '{\"prompt\":\"Um barco de papel em um lago ao pôr do sol\",\"duration\":5,\"size\":\"16:9\"}'
+```
+
+Resposta imediata: `{"id":"task_...","status":"processing"}`. Consulte:
+
+```powershell
+curl http://127.0.0.1:8787/v1/videos/task_...
+curl -L http://127.0.0.1:8787/v1/videos/task_.../content -o video.mp4
+```
+
+- `images`: imagem inicial ou referências (data URL/URL/base64).
+- A duração real pode variar (pedimos 5s e o muse.ai entregou 10s).
+- O vídeo fica em `data/media/` e é servido em `/v1/media/{arquivo}`.
+
+> O mesmo Chromium atende chat, imagem e vídeo, então as requisições são serializadas. Um vídeo em andamento bloqueia chats até terminar.
+
+### URL pública
+
+Por padrão as URLs de mídia apontam para `http://127.0.0.1:8787`. Se você expuser o router em outro endereço:
+
+```powershell
+$env:MUSE_ROUTER_PUBLIC_BASE="https://meu-router.exemplo.com"
+```
+
+### Várias contas
+
+Importe cada conta pela extensão (em janelas/perfis diferentes). O router:
+
+- escolhe a conta usada há mais tempo (LRU);
+- mantém uma página quente por conta (até 3 contextos);
+- marca a conta como `ok`/`erro` e tenta outra automaticamente se a sessão cair;
+- serializa requisições na mesma conta, evitando duas abas na mesma sessão.
+
+Gerenciar uma conta:
+
+```powershell
+curl -X PATCH http://127.0.0.1:8787/accounts/acc_xxx `
+  -H "Content-Type: application/json" `
+  -d '{\"label\":\"muse-2\",\"enabled\":true}'
+
+curl -X PATCH http://127.0.0.1:8787/accounts/acc_xxx `
+  -H "Content-Type: application/json" `
+  -d '{\"proxy\":\"socks5://usuario:senha@host:1080\"}'
+
+curl -X PATCH http://127.0.0.1:8787/accounts/acc_xxx `
+  -H "Content-Type: application/json" `
+  -d '{\"clear_proxy\":true}'
+```
+
+O proxy vale tanto para o navegador quanto para `/api/session` e `/api/hatch/vm/wake`.
+
+### Painel admin
+
+Abra `http://127.0.0.1:8787/admin`. Se `MUSE_ROUTER_API_KEY` estiver definido, cole a chave no topo da página.
+
+Mostra contas, status, validade, proxy, tarefas e mídia gerada; permite renovar, testar, ativar/desativar, editar proxy e excluir.
+
+### Imagem assíncrona
+
+Para prompts longos ou proxies que cortam conexões em ~60s:
+
+```powershell
+curl -X POST http://127.0.0.1:8787/v1/images/tasks `
+  -H "Content-Type: application/json" `
+  -d '{\"prompt\":\"Uma cidade futurista ao anoitecer\",\"size\":\"16:9\"}'
+
+curl http://127.0.0.1:8787/v1/images/tasks/task_...
+```
+
+HTTP 202 = aceito. Consulte até `completed` ou `failed`.
+
+### Quota
+
+```powershell
+curl http://127.0.0.1:8787/accounts/acc_xxx/quota
+```
+
+Resposta:
+
+```json
+{
+  "ok": true,
+  "quota": {
+    "plan": "Free plan",
+    "weekly_reset": "Dec 11",
+    "weekly_used_pct": 61,
+    "extra_used_pct": 0,
+    "extra_left": "1B tokens left"
+  }
+}
+```
+
+A leitura abre o menu Settings → Settings → Usage em um contexto descartável e fecha tudo ao final. O último resultado fica em cache no painel admin.
+
+### Streaming real
+
+Com `stream: true`, o router lê o DOM a cada ~120ms e envia os deltas conforme o muse.ai escreve. O primeiro delta pode vir grande (o modelo começa a renderizar em blocos), mas os seguintes são incrementais.
+
+---
+
+## 5. Segurança
+
+- O cofre fica em `data/vault.json`, criptografado com Fernet.
+- A chave fica em `data/.key` (ou `MUSE_ROUTER_KEY`). **Não versione** `data/`.
+- Cookie é a conta inteira; use `127.0.0.1` ou HTTPS + API key.
+- O `hatch_vml` (~2 dias) é renovado automaticamente pelo `/api/session`; o `hatch_sess` (~30 dias) também é atualizado quando o muse.ai o rotaciona.
+- TLS usa o armazenamento de certificados do Windows via `truststore` (funciona atrás de proxy corporativo).
+- Use conta secundária para automação; a automação não é oficial e pode violar os termos do muse.ai.
+
+---
+
+## 6. Como funciona o cliente Playwright
+
+1. Um único Chromium headless e uma página "quente" por conta.
+2. Cada request confere se a página está pronta (`textarea` + hydration + sem "Connecting...").
+3. O texto entra pelo setter nativo do `textarea` (React) e o envio é um clique no botão real do composer.
+4. A resposta é lida do último bubble `hatch-agent-bubble-bg`, com scroll no container virtualizado.
+5. O fim da geração é detectado pelo desaparecimento do botão Stop (ou 8s de silêncio).
+6. Depois da resposta, os cookies rotacionados são lidos do contexto e gravados no cofre.
+
+O endpoint `POST /accounts/{id}/probe` salva screenshot/HTML da página para depuração.
+
+---
+
+## Endpoints
+
+| Método | Rota | Auth | O que faz |
+|---|---|---|---|
+| GET | `/health` | não | status |
+| POST | `/connect/muse/cookie` | sim* | recebe a sessão da extensão |
+| GET | `/accounts` | sim* | lista contas (sem cookies) |
+| PATCH | `/accounts/{id}` | sim* | label, enabled e proxy |
+| DELETE | `/accounts/{id}` | sim* | remove conta |
+| POST | `/accounts/{id}/renew` | sim* | renova sessão/VM sem navegador |
+| POST | `/accounts/renew` | sim* | renova todas as contas |
+| GET | `/accounts/{id}/quota` | sim* | quota semanal do muse.ai |
+| POST | `/accounts/{id}/probe` | sim* | screenshot/HTML no Playwright |
+| GET | `/admin` | não | painel web |
+| GET | `/admin/status` | sim* | dados do painel |
+| GET | `/v1/models` | não | modelos (spark, image, video) |
+| POST | `/v1/chat/completions` | sim* | chat (normal ou SSE real) |
+| POST | `/v1/responses` | sim* | Codex/Responses API (texto) |
+| POST | `/v1/messages` | sim* | Anthropic Messages API (texto) |
+| POST | `/v1/images/generations` | sim* | text-to-image |
+| POST | `/v1/images/edits` | sim* | image-to-image (multipart/JSON) |
+| POST | `/v1/images/tasks` | sim* | fila assíncrona de imagem |
+| GET | `/v1/images/tasks/{id}` | sim* | status da imagem |
+| POST | `/v1/videos` | sim* | cria tarefa de vídeo |
+| GET | `/v1/videos/{id}` | sim* | status da tarefa |
+| GET | `/v1/videos/{id}/content` | sim* | baixa o MP4 |
+| GET | `/v1/media/{name}` | não | serve imagem/vídeo gerado |
+
+\* exigido só se `MUSE_ROUTER_API_KEY` estiver definido.

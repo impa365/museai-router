@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <title>Muse Router Connector</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="wrap">
+    <div class="top">
+      <div class="brand"><span class="diamond">◆</span> MUSE <span class="accent">ROUTER</span></div>
+      <span class="muted mono" id="ver">v0.1.0</span>
+    </div>
+
+    <div class="card">
+      <div class="row">
+        <span class="label">Router</span>
+        <span id="routerStatus" class="pill warn">…</span>
+      </div>
+      <input id="routerUrl" class="input mono" type="url" placeholder="http://127.0.0.1:8787" spellcheck="false">
+      <input id="routerKey" class="input mono" type="password" placeholder="API key do router (opcional)" autocomplete="off">
+      <div class="actions">
+        <button id="saveRouter" class="ghost">Salvar router</button>
+        <button id="testRouter" class="ghost">Testar</button>
+        <button id="openMuse" class="ghost">Abrir muse.ai</button>
+      </div>
+      <div class="hint" id="routerOut"></div>
+    </div>
+
+    <div class="card">
+      <div class="row">
+        <span class="label">Sessão do muse.ai</span>
+        <span id="sessionStatus" class="pill warn">…</span>
+      </div>
+      <div class="hint" id="sessionOut">Clique em “Ler cookies” depois de logar no muse.ai.</div>
+      <ul id="cookieList" class="cookies"></ul>
+      <div class="actions">
+        <button id="readCookies">Ler cookies</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row">
+        <span class="label">Conectar ao Router</span>
+      </div>
+      <div class="hint" id="connectOut">As cookies serão enviadas para o router configurado acima.</div>
+      <div class="actions">
+        <button id="connect" class="primary" disabled>Conectar</button>
+      </div>
+    </div>
+
+    <div class="warn">
+      Isso envia a sessão do muse.ai para o seu router. Use só um router seu/confiável e, de preferência, em <span class="mono">127.0.0.1</span>. Em produção, use HTTPS.
+    </div>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

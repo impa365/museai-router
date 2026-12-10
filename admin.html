@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Muse Router</title>
+<style>
+  :root { color-scheme: dark; --bg:#0d1117; --card:#161b22; --line:#30363d; --text:#e6edf3; --muted:#8b949e; --ok:#3fb950; --warn:#d29922; --err:#f85149; --accent:#58a6ff; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.5 system-ui,Segoe UI,Roboto,sans-serif; }
+  header { display:flex; flex-wrap:wrap; gap:12px; align-items:center; justify-content:space-between; padding:16px 22px; border-bottom:1px solid var(--line); position:sticky; top:0; background:var(--bg); z-index:5; }
+  h1 { font-size:18px; margin:0; }
+  h2 { font-size:15px; margin:22px 0 8px; }
+  main { padding:0 22px 40px; max-width:1400px; }
+  .muted { color:var(--muted); }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  input { background:#0d1117; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px 10px; min-width:260px; }
+  button { background:#21262d; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:7px 11px; cursor:pointer; font:inherit; }
+  button:hover { border-color:var(--accent); }
+  button.primary { background:#1f6feb; border-color:#1f6feb; }
+  button.danger { color:var(--err); }
+  table { width:100%; border-collapse:collapse; background:var(--card); border:1px solid var(--line); border-radius:10px; overflow:hidden; }
+  th,td { padding:9px 10px; border-bottom:1px solid var(--line); text-align:left; vertical-align:top; font-size:13px; }
+  th { color:var(--muted); font-weight:600; }
+  tr:last-child td { border-bottom:0; }
+  .pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; border:1px solid var(--line); }
+  .pill.ok { color:var(--ok); border-color:#238636; }
+  .pill.warn { color:var(--warn); border-color:#9e6a03; }
+  .pill.err { color:var(--err); border-color:#da3633; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(190px,1fr)); gap:12px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; overflow:hidden; }
+  .card img, .card video { width:100%; height:150px; object-fit:cover; display:block; background:#000; }
+  .card .meta { padding:7px 9px; font-size:12px; color:var(--muted); display:flex; justify-content:space-between; gap:8px; }
+  a { color:var(--accent); text-decoration:none; }
+  code { background:#0d1117; border:1px solid var(--line); border-radius:5px; padding:1px 5px; }
+  .empty { color:var(--muted); padding:14px; }
+  #toast { position:fixed; right:18px; bottom:18px; background:#21262d; border:1px solid var(--line); border-radius:10px; padding:10px 14px; display:none; max-width:420px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="row">
+    <h1>Muse Router</h1>
+    <span id="ver" class="muted"></span>
+    <span id="mode" class="pill"></span>
+  </div>
+  <div class="row">
+    <input id="key" type="password" placeholder="MUSE_ROUTER_API_KEY (se houver)">
+    <button id="saveKey">Salvar chave</button>
+    <button id="reload" class="primary">Atualizar</button>
+  </div>
+</header>
+<main>
+  <h2>Contas</h2>
+  <div id="accounts"></div>
+
+  <h2>Tarefas recentes</h2>
+  <div id="tasks"></div>
+
+  <h2>Mídia gerada</h2>
+  <div id="media" class="grid"></div>
+</main>
+<div id="toast"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let KEY = localStorage.getItem('muse_router_key') || '';
+$('key').value = KEY;
+
+function toast(msg, bad) {
+  const el = $('toast');
+  el.textContent = msg;
+  el.style.display = 'block';
+  el.style.borderColor = bad ? 'var(--err)' : 'var(--line)';
+  clearTimeout(window.__t);
+  window.__t = setTimeout(() => { el.style.display = 'none'; }, 4000);
+}
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function fmt(ts) { return ts ? new Date(ts * 1000).toLocaleString('pt-BR') : '—'; }
+function bytes(n) { return n == null ? '—' : (n > 1048576 ? (n/1048576).toFixed(1)+' MB' : (n/1024).toFixed(0)+' KB'); }
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {});
+  if (KEY) headers.Authorization = 'Bearer ' + KEY;
+  const r = await fetch(path, Object.assign({}, opts, { headers }));
+  const text = await r.text();
+  let body = null;
+  try { body = JSON.parse(text); } catch (e) {}
+  if (!r.ok) throw new Error((body && (body.detail || body.error)) || ('HTTP ' + r.status));
+  return body;
+}
+
+async function load() {
+  try {
+    const s = await api('/admin/status');
+    $('ver').textContent = 'v' + s.version;
+    $('mode').textContent = s.mode;
+    $('mode').className = 'pill ' + (s.mode === 'playwright' ? 'ok' : 'warn');
+    renderAccounts(s.accounts || []);
+    renderTasks(s.tasks || []);
+    renderMedia(s.media || []);
+  } catch (e) {
+    toast('Erro ao carregar: ' + e.message, true);
+  }
+}
+
+function renderAccounts(accounts) {
+  if (!accounts.length) { $('accounts').innerHTML = '<div class="empty">Nenhuma conta. Use a extensão Muse Router Connector para importar.</div>'; return; }
+  const rows = accounts.map((a) => {
+    const status = a.ok === true ? '<span class="pill ok">ok</span>' : a.ok === false ? '<span class="pill err">erro</span>' : '<span class="pill warn">não testada</span>';
+    const exp = a.expires_at ? (a.expires_at * 1000 < Date.now() ? '<span class="pill err">expirada</span>' : fmt(a.expires_at)) : '—';
+    const proxy = a.proxy ? esc(a.proxy.server + (a.proxy.username ? ' (' + a.proxy.username + ')' : '')) : '<span class="muted">direto</span>';
+    const q = a.quota && a.quota.found
+      ? `<br><span class="muted">${esc(a.quota.plan || '')} · ${a.quota.weekly_used_pct != null ? a.quota.weekly_used_pct + '% usado' : ''}${a.quota.weekly_reset ? ' · renova ' + esc(a.quota.weekly_reset) : ''}</span>`
+      : '';
+    return `<tr>
+      <td><b>${esc(a.label)}</b><br><span class="muted">${esc(a.id)}</span></td>
+      <td>${status}<br><span class="muted">${esc(a.note || '')}</span></td>
+      <td>${exp}<br><span class="muted">keepalive: ${fmt(a.last_keepalive_at)}</span>${q}</td>
+      <td>${proxy}</td>
+      <td>${a.enabled ? 'ativa' : '<span class="pill warn">desativada</span>'}</td>
+      <td class="row">
+        <button onclick="renew('${a.id}')">Renovar</button>
+        <button onclick="quota('${a.id}')">Quota</button>
+        <button onclick="probe('${a.id}')">Testar</button>
+        <button onclick="editProxy('${a.id}')">Proxy</button>
+        <button onclick="toggle('${a.id}', ${a.enabled ? 'false' : 'true'})">${a.enabled ? 'Desativar' : 'Ativar'}</button>
+        <button class="danger" onclick="del('${a.id}')">Excluir</button>
+      </td>
+    </tr>`;
+  }).join('');
+  $('accounts').innerHTML = `<table><thead><tr><th>Conta</th><th>Status</th><th>Validade</th><th>Proxy</th><th>Ativa</th><th>Ações</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+function renderTasks(tasks) {
+  if (!tasks.length) { $('tasks').innerHTML = '<div class="empty">Nenhuma tarefa.</div>'; return; }
+  const rows = tasks.map((t) => {
+    const cls = t.status === 'completed' ? 'ok' : t.status === 'failed' ? 'err' : 'warn';
+    const url = t.url || (t.result && t.result.url) || '';
+    const link = url ? `<a href="${esc(url)}" target="_blank">abrir</a>` : '';
+    return `<tr><td><code>${esc(t.id)}</code></td><td>${esc(t.kind)}</td><td><span class="pill ${cls}">${esc(t.status)}</span></td><td>${esc((t.prompt || '').slice(0, 90))}</td><td>${esc(t.error || '')} ${link}</td><td>${fmt(t.created_at)}</td></tr>`;
+  }).join('');
+  $('tasks').innerHTML = `<table><thead><tr><th>ID</th><th>Tipo</th><th>Status</th><th>Prompt</th><th>Resultado</th><th>Criada</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+function renderMedia(media) {
+  if (!media.length) { $('media').innerHTML = '<div class="empty">Nenhuma mídia gerada ainda.</div>'; return; }
+  $('media').innerHTML = media.map((m) => {
+    const video = /\.(mp4|webm|mov)$/i.test(m.name);
+    const preview = video
+      ? `<video src="${esc(m.url)}" muted preload="metadata"></video>`
+      : `<img src="${esc(m.url)}" loading="lazy">`;
+    return `<div class="card">${preview}<div class="meta"><span>${bytes(m.bytes)}</span><a href="${esc(m.url)}" target="_blank">abrir</a></div></div>`;
+  }).join('');
+}
+
+async function renew(id) { try { const r = await api('/accounts/' + id + '/renew', {method:'POST'}); toast('Renovada: ' + (r.status || 'ok')); load(); } catch (e) { toast(e.message, true); } }
+async function quota(id) { try { const r = await api('/accounts/' + id + '/quota'); toast(r.ok ? 'Quota atualizada' : 'Quota não encontrada'); load(); } catch (e) { toast(e.message, true); } }
+async function probe(id) { try { await api('/accounts/' + id + '/probe', {method:'POST'}); toast('Teste ok'); load(); } catch (e) { toast(e.message, true); } }
+async function toggle(id, enabled) { try { await api('/accounts/' + id, {method:'PATCH', headers:{'Content-Type':'application/json'}, body:JSON.stringify({enabled})}); load(); } catch (e) { toast(e.message, true); } }
+async function del(id) { if (!confirm('Excluir a conta ' + id + '?')) return; try { await api('/accounts/' + id, {method:'DELETE'}); toast('Conta excluída'); load(); } catch (e) { toast(e.message, true); } }
+async function editProxy(id) {
+  const v = prompt('Proxy (ex.: http://user:senha@host:8080 ou socks5://host:1080). Vazio remove:');
+  if (v === null) return;
+  try {
+    await api('/accounts/' + id, {method:'PATCH', headers:{'Content-Type':'application/json'}, body:JSON.stringify(v.trim() ? {proxy:v.trim()} : {clear_proxy:true})});
+    toast('Proxy atualizado'); load();
+  } catch (e) { toast(e.message, true); }
+}
+
+$('saveKey').onclick = () => { KEY = $('key').value.trim(); localStorage.setItem('muse_router_key', KEY); toast('Chave salva'); load(); };
+$('reload').onclick = load;
+load();
+setInterval(load, 15000);
+</script>
+</body>
+</html>
