@@ -1,5 +1,10 @@
 # Avisos de terceiros
 
+## 9router
+
+O modelo de **API keys com escopo de contas e modelos** foi inspirado no
+[9router](https://github.com/decolua/9router) (MIT), sem cópia de código.
+
 ## muse2api
 
 Parte da lógica deste projeto foi adaptada de **muse2api**

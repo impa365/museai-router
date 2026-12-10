@@ -31,6 +31,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from api_keys import ALLOWED_MODELS, ApiKeyStore
 from muse_client import (
     MAX_REFS,
     MEDIA_DIR,
@@ -50,7 +51,7 @@ from pix import (
 )
 from vault import CookieVault
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 MODE = os.environ.get("MUSE_ROUTER_MODE", "mock").strip().lower()
 KEEPALIVE_INTERVAL = int(os.environ.get("MUSE_ROUTER_KEEPALIVE_SECONDS", "900"))
 
@@ -134,6 +135,7 @@ def _load_api_key() -> str:
 API_KEY = _load_api_key()
 ADMIN_PASSWORD = _load_admin_password()
 ADMIN_SECRET = _load_admin_secret()
+KEY_STORE = ApiKeyStore(DATA_DIR / "api_keys.json")
 
 vault = CookieVault()
 client = get_client(MODE)
@@ -210,15 +212,31 @@ class AccountPool:
 
     def acquire(self, account_id: str | None = None,
                 exclude: set[str] | None = None,
-                timeout: float = 300.0) -> dict[str, Any] | None:
+                timeout: float = 300.0,
+                allowed: set[str] | None = None) -> dict[str, Any] | None:
         exclude = set(exclude or [])
+        allowed_ids = set(allowed or [])
         deadline = time.time() + timeout
         with self.cond:
+            eligible = []
+            for item in vault.list_accounts():
+                acc = vault.get_account(item["id"])
+                if not acc or not acc.get("enabled", True):
+                    continue
+                if allowed_ids and acc["id"] not in allowed_ids:
+                    continue
+                eligible.append(acc["id"])
+            if not eligible or set(eligible) <= exclude:
+                return None
+            if account_id and account_id not in eligible:
+                return None
             while True:
                 raw = []
                 for item in vault.list_accounts():
                     acc = vault.get_account(item["id"])
                     if not acc or not acc.get("enabled", True):
+                        continue
+                    if allowed_ids and acc["id"] not in allowed_ids:
                         continue
                     if acc["id"] in self.busy or acc["id"] in exclude:
                         continue
@@ -260,8 +278,9 @@ class AccountAuthError(MuseAuthError):
 
 
 def _acquire(account_id: str | None = None,
-             exclude: set[str] | None = None) -> dict[str, Any]:
-    acc = POOL.acquire(account_id, exclude)
+             exclude: set[str] | None = None,
+             allowed: set[str] | None = None) -> dict[str, Any]:
+    acc = POOL.acquire(account_id, exclude, allowed=allowed)
     if not acc:
         raise HTTPException(status_code=409, detail="no_muse_account_available")
     try:
@@ -275,13 +294,14 @@ def _acquire(account_id: str | None = None,
         raise
 
 
-def _acquire_working(account_id: str | None = None) -> dict[str, Any]:
+def _acquire_working(account_id: str | None = None,
+                     allowed: set[str] | None = None) -> dict[str, Any]:
     """Adquire uma conta que também passou pela renovação; tenta outra se preciso."""
     tried: set[str] = set()
     last: Exception | None = None
     for _ in range(2):
         try:
-            return _acquire(account_id if not tried else None, exclude=tried)
+            return _acquire(account_id if not tried else None, exclude=tried, allowed=allowed)
         except AccountAuthError as exc:
             tried.add(exc.account_id)
             last = exc
@@ -290,13 +310,14 @@ def _acquire_working(account_id: str | None = None) -> dict[str, Any]:
     raise HTTPException(status_code=409, detail="no_muse_account_available")
 
 
-def _run_with_failover(fn, account_id: str | None = None):
+def _run_with_failover(fn, account_id: str | None = None,
+                       allowed: set[str] | None = None):
     """Executa fn(account) e, se a conta falhar, tenta outra uma vez."""
     tried: set[str] = set()
     last: Exception | None = None
     for _ in range(2):
         try:
-            acc = _acquire(account_id if not tried else None, exclude=tried)
+            acc = _acquire(account_id if not tried else None, exclude=tried, allowed=allowed)
         except AccountAuthError as exc:
             tried.add(exc.account_id)
             last = exc
@@ -381,14 +402,66 @@ def _token_from(authorization: str | None, x_api_key: str | None) -> str:
 
 
 def require_key(
+    request: Request,
     authorization: str | None = Header(default=None),
     x_api_key: str | None = Header(default=None),
 ) -> None:
-    if not API_KEY:
-        return
     token = _token_from(authorization, x_api_key)
-    if not token or not hmac.compare_digest(token, API_KEY):
-        raise HTTPException(status_code=401, detail="invalid_api_key")
+    if API_KEY and token and hmac.compare_digest(token, API_KEY):
+        request.state.api_key = {
+            "name": "master", "master": True,
+            "allowed_accounts": [], "models": [],
+        }
+        return
+    if token:
+        record = KEY_STORE.verify(token)
+        if record:
+            if record.get("rate_limited"):
+                raise HTTPException(
+                    status_code=429,
+                    detail="api_key_rate_limit",
+                    headers={"Retry-After": "60"},
+                )
+            request.state.api_key = record
+            return
+    if not API_KEY and not KEY_STORE.has_any():
+        request.state.api_key = {
+            "name": "local", "master": True,
+            "allowed_accounts": [], "models": [],
+        }
+        return
+    raise HTTPException(status_code=401, detail="invalid_api_key")
+
+
+def require_import_key(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+) -> None:
+    """Importar cookies exige master key ou sessão do painel."""
+    token = _token_from(authorization, x_api_key)
+    if API_KEY and token and hmac.compare_digest(token, API_KEY):
+        return
+    if _verify_session(request.cookies.get(SESSION_COOKIE)):
+        return
+    if not API_KEY and not KEY_STORE.has_any():
+        return
+    raise HTTPException(status_code=401, detail="import_requires_master_key")
+
+
+def _scope(request: Request) -> dict[str, Any]:
+    return getattr(request.state, "api_key", {}) or {}
+
+
+def _allowed_accounts(scope: dict[str, Any]) -> set[str] | None:
+    values = scope.get("allowed_accounts") or []
+    return set(values) if values else None
+
+
+def _check_model(scope: dict[str, Any], capability: str) -> None:
+    models = set(scope.get("models") or [])
+    if models and capability not in models:
+        raise HTTPException(status_code=403, detail="model_not_allowed_for_api_key")
 
 
 def require_admin_or_key(
@@ -485,19 +558,29 @@ class AccountUpdate(BaseModel):
     clear_proxy: bool = False
 
 
+class KeyCreate(BaseModel):
+    name: str
+    allowed_accounts: list[str] = Field(default_factory=list)
+    models: list[str] = Field(default_factory=list)
+    expires_at: int | None = None
+    rate_limit_per_day: int = 0
+
+
+class KeyUpdate(BaseModel):
+    name: str | None = None
+    enabled: bool | None = None
+    allowed_accounts: list[str] | None = None
+    models: list[str] | None = None
+    expires_at: int | None = None
+    rate_limit_per_day: int | None = None
+
+
 def require_anthropic_key(
+    request: Request,
     authorization: str | None = Header(default=None),
     x_api_key: str | None = Header(default=None),
 ) -> None:
-    if not API_KEY:
-        return
-    token = ""
-    if x_api_key:
-        token = x_api_key.strip()
-    elif authorization and authorization.startswith("Bearer "):
-        token = authorization[7:].strip()
-    if token != API_KEY:
-        raise HTTPException(status_code=401, detail="invalid_api_key")
+    require_key(request, authorization, x_api_key)
 
 
 def _content_text(content: str | list[dict[str, Any]] | None) -> str:
@@ -594,7 +677,7 @@ def health() -> dict[str, Any]:
     }
 
 
-@app.post("/connect/muse/cookie", dependencies=[Depends(require_key)])
+@app.post("/connect/muse/cookie", dependencies=[Depends(require_import_key)])
 def connect_muse_cookie(payload: CookiePayload) -> dict[str, Any]:
     try:
         account = vault.save_account(payload.model_dump())
@@ -738,18 +821,21 @@ def models() -> dict[str, Any]:
 
 
 @app.post("/v1/chat/completions", dependencies=[Depends(require_key)])
-def chat_completions(req: ChatRequest):
+def chat_completions(req: ChatRequest, request: Request):
     prompt = prompt_from(req.messages)
     if not prompt:
         raise HTTPException(status_code=400, detail="empty_prompt")
 
+    scope = _scope(request)
+    _check_model(scope, "muse-spark")
+    allowed = _allowed_accounts(scope)
     model = "muse-spark"
     cid = "chatcmpl-" + uuid.uuid4().hex[:24]
     created = int(time.time())
 
     if req.stream:
         try:
-            account = _acquire_working(req.account_id)
+            account = _acquire_working(req.account_id, allowed=allowed)
         except MuseAuthError as e:
             raise HTTPException(status_code=401, detail=str(e))
 
@@ -790,7 +876,7 @@ def chat_completions(req: ChatRequest):
         )
 
     try:
-        result = _run_with_failover(lambda a: client.complete(a, prompt), req.account_id)
+        result = _run_with_failover(lambda a: client.complete(a, prompt), req.account_id, allowed=allowed)
     except MuseAuthError as e:
         raise HTTPException(status_code=401, detail=str(e))
     except HTTPException:
@@ -896,16 +982,19 @@ def _responses_object(cid: str, model: str, text: str, usage: dict[str, int]) ->
 
 
 @app.post("/v1/responses", dependencies=[Depends(require_key)])
-def responses_api(req: ResponsesRequest):
+def responses_api(req: ResponsesRequest, request: Request):
     prompt = _responses_prompt(req)
     if not prompt:
         raise HTTPException(status_code=400, detail="input_empty")
+    scope = _scope(request)
+    _check_model(scope, "muse-spark")
+    allowed = _allowed_accounts(scope)
     model = "muse-spark"
     cid = "resp_" + uuid.uuid4().hex[:24]
 
     if req.stream:
         try:
-            account = _acquire_working(req.account_id)
+            account = _acquire_working(req.account_id, allowed=allowed)
         except MuseAuthError as e:
             raise HTTPException(status_code=401, detail=str(e))
 
@@ -960,7 +1049,7 @@ def responses_api(req: ResponsesRequest):
                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
     try:
-        result = _run_with_failover(lambda a: client.complete(a, prompt), req.account_id)
+        result = _run_with_failover(lambda a: client.complete(a, prompt), req.account_id, allowed=allowed)
     except MuseAuthError as e:
         raise HTTPException(status_code=401, detail=str(e))
     except HTTPException:
@@ -977,16 +1066,19 @@ def responses_api(req: ResponsesRequest):
 
 
 @app.post("/v1/messages", dependencies=[Depends(require_anthropic_key)])
-def anthropic_messages(req: AnthropicRequest):
+def anthropic_messages(req: AnthropicRequest, request: Request):
     prompt = _anthropic_prompt(req)
     if not prompt:
         raise HTTPException(status_code=400, detail="messages_empty")
+    scope = _scope(request)
+    _check_model(scope, "muse-spark")
+    allowed = _allowed_accounts(scope)
     model = "muse-spark"
     cid = "msg_" + uuid.uuid4().hex[:24]
 
     if req.stream:
         try:
-            account = _acquire_working(req.account_id)
+            account = _acquire_working(req.account_id, allowed=allowed)
         except MuseAuthError as e:
             raise HTTPException(status_code=401, detail=str(e))
 
@@ -1036,7 +1128,7 @@ def anthropic_messages(req: AnthropicRequest):
                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
     try:
-        result = _run_with_failover(lambda a: client.complete(a, prompt), req.account_id)
+        result = _run_with_failover(lambda a: client.complete(a, prompt), req.account_id, allowed=allowed)
     except MuseAuthError as e:
         raise HTTPException(status_code=401, detail=str(e))
     except HTTPException:
@@ -1179,13 +1271,15 @@ def _image_response(req: ImageRequest, res: dict[str, Any]) -> dict[str, Any]:
 
 
 def _run_media(prompt: str, kind: str, timeout: int, refs: list[Any],
-               account_id: str | None) -> dict[str, Any]:
+               account_id: str | None,
+               allowed: set[str] | None = None) -> dict[str, Any]:
     try:
         return _run_with_failover(
             lambda acc: client.generate(
                 acc, prompt, expect=kind, references=refs, timeout=timeout,
             ),
             account_id,
+            allowed=allowed,
         )
     except MuseAuthError as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
@@ -1196,20 +1290,25 @@ def _run_media(prompt: str, kind: str, timeout: int, refs: list[Any],
 
 
 @app.post("/v1/images/generations", dependencies=[Depends(require_key)])
-def images_generations(req: ImageRequest):
+def images_generations(req: ImageRequest, request: Request):
     if not req.prompt.strip():
         raise HTTPException(status_code=400, detail="prompt_empty")
+    scope = _scope(request)
+    _check_model(scope, "muse-image")
+    allowed = _allowed_accounts(scope)
     refs = _reference_list(req)
     prompt = _build_image_prompt(req, bool(refs))
     timeout = int(req.timeout or 240)
     data = []
     for _ in range(max(1, min(req.n, 4))):
-        res = _run_media(prompt, "image", timeout, refs, req.account_id)
+        res = _run_media(prompt, "image", timeout, refs, req.account_id, allowed=allowed)
         data.append(_image_response(req, res)["data"][0])
     return {"created": int(time.time()), "data": data}
 
 
-def _create_image_task(req: ImageRequest, prompt: str, refs: list[Any]) -> dict[str, Any]:
+def _create_image_task(req: ImageRequest, prompt: str, refs: list[Any],
+                       allowed: set[str] | None = None,
+                       key_id: str | None = None) -> dict[str, Any]:
     task_id = "task_" + uuid.uuid4().hex[:20]
     task = {
         "id": task_id,
@@ -1221,6 +1320,7 @@ def _create_image_task(req: ImageRequest, prompt: str, refs: list[Any]) -> dict[
         "created_at": int(time.time()),
         "updated_at": int(time.time()),
         "prompt": req.prompt,
+        "key_id": key_id,
     }
     with TASKS_LOCK:
         TASKS[task_id] = task
@@ -1231,7 +1331,7 @@ def _create_image_task(req: ImageRequest, prompt: str, refs: list[Any]) -> dict[
             TASKS[task_id].update(status="processing", progress=15, updated_at=int(time.time()))
             _save_tasks()
         try:
-            res = _run_media(prompt, "image", int(req.timeout or 240), refs, req.account_id)
+            res = _run_media(prompt, "image", int(req.timeout or 240), refs, req.account_id, allowed=allowed)
             item = _image_response(req, res)["data"][0]
             with TASKS_LOCK:
                 TASKS[task_id].update(
@@ -1251,20 +1351,27 @@ def _create_image_task(req: ImageRequest, prompt: str, refs: list[Any]) -> dict[
 
 
 @app.post("/v1/images/tasks", dependencies=[Depends(require_key)], status_code=202)
-def create_image_task(req: ImageRequest):
+def create_image_task(req: ImageRequest, request: Request):
     if not req.prompt.strip():
         raise HTTPException(status_code=400, detail="prompt_empty")
+    scope = _scope(request)
+    _check_model(scope, "muse-image")
+    allowed = _allowed_accounts(scope)
+    key_id = None if scope.get("master") else scope.get("id")
     refs = _reference_list(req)
     prompt = _build_image_prompt(req, bool(refs))
-    task = _create_image_task(req, prompt, refs)
+    task = _create_image_task(req, prompt, refs, allowed=allowed, key_id=key_id)
     return {k: task[k] for k in ("id", "task_id", "object", "status", "progress", "created_at")}
 
 
 @app.get("/v1/images/tasks/{task_id}", dependencies=[Depends(require_key)])
-def get_image_task(task_id: str):
+def get_image_task(task_id: str, request: Request):
+    scope = _scope(request)
     with TASKS_LOCK:
         task = TASKS.get(task_id)
         if not task or task.get("kind") != "image":
+            raise HTTPException(status_code=404, detail="task_not_found")
+        if not scope.get("master") and task.get("key_id") != scope.get("id"):
             raise HTTPException(status_code=404, detail="task_not_found")
         out = dict(task)
     if out.get("status") == "completed":
@@ -1283,6 +1390,9 @@ async def images_edits(request: Request):
     timeout = None
     account_id = None
     refs: list[Any] = []
+    scope = _scope(request)
+    _check_model(scope, "muse-image")
+    allowed = _allowed_accounts(scope)
 
     if "multipart/form-data" in content_type:
         form = await request.form(max_files=MAX_REFS, max_fields=20)
@@ -1335,13 +1445,15 @@ async def images_edits(request: Request):
     )
     res = await asyncio.to_thread(
         _run_media, _build_image_prompt(req, True), "image",
-        int(timeout or 240), refs, account_id,
+        int(timeout or 240), refs, account_id, allowed,
     )
     return _image_response(req, res)
 
 
 def _create_video_task(prompt: str, refs: list[Any], timeout: int,
-                       account_id: str | None) -> dict[str, Any]:
+                       account_id: str | None,
+                       allowed: set[str] | None = None,
+                       key_id: str | None = None) -> dict[str, Any]:
     task_id = "task_" + uuid.uuid4().hex[:20]
     task = {
         "id": task_id,
@@ -1353,6 +1465,7 @@ def _create_video_task(prompt: str, refs: list[Any], timeout: int,
         "created_at": int(time.time()),
         "updated_at": int(time.time()),
         "prompt": prompt,
+        "key_id": key_id,
     }
     with TASKS_LOCK:
         TASKS[task_id] = task
@@ -1363,7 +1476,7 @@ def _create_video_task(prompt: str, refs: list[Any], timeout: int,
             TASKS[task_id].update(status="processing", progress=15, updated_at=int(time.time()))
             _save_tasks()
         try:
-            res = _run_media(prompt, "video", timeout, refs, account_id)
+            res = _run_media(prompt, "video", timeout, refs, account_id, allowed=allowed)
             url = _media_url(res["filename"])
             with TASKS_LOCK:
                 TASKS[task_id].update(
@@ -1387,21 +1500,31 @@ def _create_video_task(prompt: str, refs: list[Any], timeout: int,
 
 @app.post("/v1/videos", dependencies=[Depends(require_key)])
 @app.post("/v1/videos/generations", dependencies=[Depends(require_key)])
-def create_video(req: VideoRequest):
+def create_video(req: VideoRequest, request: Request):
     if not req.prompt.strip():
         raise HTTPException(status_code=400, detail="prompt_empty")
+    scope = _scope(request)
+    _check_model(scope, "muse-video")
+    allowed = _allowed_accounts(scope)
+    key_id = None if scope.get("master") else scope.get("id")
     refs = _reference_list(req)
     prompt = _build_video_prompt(req, bool(refs))
-    task = _create_video_task(prompt, refs, int(req.timeout or 600), req.account_id)
+    task = _create_video_task(
+        prompt, refs, int(req.timeout or 600), req.account_id,
+        allowed=allowed, key_id=key_id,
+    )
     return {k: task[k] for k in ("id", "task_id", "object", "status", "progress", "created_at")}
 
 
 @app.get("/v1/videos/{task_id}", dependencies=[Depends(require_key)])
 @app.get("/v1/videos/generations/{task_id}", dependencies=[Depends(require_key)])
-def get_video(task_id: str):
+def get_video(task_id: str, request: Request):
+    scope = _scope(request)
     with TASKS_LOCK:
         task = TASKS.get(task_id)
         if not task:
+            raise HTTPException(status_code=404, detail="task_not_found")
+        if not scope.get("master") and task.get("key_id") != scope.get("id"):
             raise HTTPException(status_code=404, detail="task_not_found")
         out = dict(task)
     if out.get("status") == "completed":
@@ -1415,10 +1538,13 @@ def get_video(task_id: str):
 
 @app.get("/v1/videos/{task_id}/content", dependencies=[Depends(require_key)])
 @app.head("/v1/videos/{task_id}/content", dependencies=[Depends(require_key)])
-def get_video_content(task_id: str):
+def get_video_content(task_id: str, request: Request):
+    scope = _scope(request)
     with TASKS_LOCK:
         task = TASKS.get(task_id)
         if not task:
+            raise HTTPException(status_code=404, detail="task_not_found")
+        if not scope.get("master") and task.get("key_id") != scope.get("id"):
             raise HTTPException(status_code=404, detail="task_not_found")
         result = dict(task.get("result") or {})
     name = os.path.basename(str(result.get("filename") or ""))
@@ -1481,6 +1607,8 @@ def admin_asset(asset: str):
         return FileResponse(ADMIN_CSS, media_type="text/css")
     if asset == "admin.js":
         return FileResponse(ADMIN_JS, media_type="application/javascript")
+    if asset == "logo.svg":
+        return FileResponse(BASE_DIR / "logo.svg", media_type="image/svg+xml")
     raise HTTPException(status_code=404, detail="asset_not_found")
 
 
@@ -1563,6 +1691,91 @@ def admin_audit() -> dict[str, Any]:
     return {"ok": True, "lines": lines}
 
 
+def _validate_key_scope(accounts: list[str] | None, models: list[str] | None) -> tuple[list[str], list[str]]:
+    accounts = list(accounts or [])
+    models = list(models or [])
+    valid_accounts = {a["id"] for a in vault.list_accounts()}
+    bad_accounts = [a for a in accounts if a not in valid_accounts]
+    if bad_accounts:
+        raise HTTPException(status_code=400, detail="conta_inexistente: " + ", ".join(bad_accounts))
+    bad_models = [m for m in models if m not in ALLOWED_MODELS]
+    if bad_models:
+        raise HTTPException(status_code=400, detail="modelo_invalido: " + ", ".join(bad_models))
+    return accounts, models
+
+
+@app.get("/admin/keys", dependencies=[Depends(require_admin_or_key)])
+def admin_keys() -> dict[str, Any]:
+    return {
+        "ok": True,
+        "keys": KEY_STORE.list(),
+        "accounts": vault.list_accounts(),
+        "models": list(ALLOWED_MODELS),
+    }
+
+
+@app.post("/admin/keys", dependencies=[Depends(require_admin_or_key)])
+def admin_key_create(body: KeyCreate) -> dict[str, Any]:
+    if not body.name.strip():
+        raise HTTPException(status_code=400, detail="nome_obrigatorio")
+    accounts, models = _validate_key_scope(body.allowed_accounts, body.models)
+    public, raw = KEY_STORE.create(
+        body.name, accounts, models,
+        expires_at=body.expires_at,
+        rate_limit_per_day=body.rate_limit_per_day,
+    )
+    _audit("api_key_create", f"{public['name']} ({public['id']})")
+    return {"ok": True, "key": public, "raw": raw}
+
+
+@app.patch("/admin/keys/{key_id}", dependencies=[Depends(require_admin_or_key)])
+def admin_key_update(key_id: str, body: KeyUpdate) -> dict[str, Any]:
+    fields: dict[str, Any] = {}
+    if body.name is not None:
+        if not body.name.strip():
+            raise HTTPException(status_code=400, detail="nome_obrigatorio")
+        fields["name"] = body.name.strip()[:80]
+    if body.enabled is not None:
+        fields["enabled"] = body.enabled
+    if body.allowed_accounts is not None or body.models is not None:
+        current = KEY_STORE.get(key_id)
+        if not current:
+            raise HTTPException(status_code=404, detail="key_not_found")
+        accounts, models = _validate_key_scope(
+            body.allowed_accounts if body.allowed_accounts is not None else current.get("allowed_accounts"),
+            body.models if body.models is not None else current.get("models"),
+        )
+        fields["allowed_accounts"] = accounts
+        fields["models"] = models
+    if body.expires_at is not None:
+        fields["expires_at"] = body.expires_at
+    if body.rate_limit_per_day is not None:
+        fields["rate_limit_per_day"] = max(0, body.rate_limit_per_day)
+    updated = KEY_STORE.update(key_id, **fields)
+    if not updated:
+        raise HTTPException(status_code=404, detail="key_not_found")
+    _audit("api_key_update", f"{updated['name']} ({key_id})")
+    return {"ok": True, "key": updated}
+
+
+@app.post("/admin/keys/{key_id}/rotate", dependencies=[Depends(require_admin_or_key)])
+def admin_key_rotate(key_id: str) -> dict[str, Any]:
+    result = KEY_STORE.rotate(key_id)
+    if not result:
+        raise HTTPException(status_code=404, detail="key_not_found")
+    public, raw = result
+    _audit("api_key_rotate", f"{public['name']} ({key_id})")
+    return {"ok": True, "key": public, "raw": raw}
+
+
+@app.delete("/admin/keys/{key_id}", dependencies=[Depends(require_admin_or_key)])
+def admin_key_delete(key_id: str) -> dict[str, Any]:
+    if not KEY_STORE.delete(key_id):
+        raise HTTPException(status_code=404, detail="key_not_found")
+    _audit("api_key_delete", key_id)
+    return {"ok": True}
+
+
 @app.get("/admin/status", dependencies=[Depends(require_admin_or_key)])
 def admin_status() -> dict[str, Any]:
     media = []
@@ -1589,6 +1802,7 @@ def admin_status() -> dict[str, Any]:
         "accounts": vault.list_accounts(),
         "tasks": tasks,
         "media": media,
+        "keys_count": len(KEY_STORE.list()),
         "security": {
             "api_key_enabled": bool(API_KEY),
             "admin_password_file": "data/admin_password.txt",

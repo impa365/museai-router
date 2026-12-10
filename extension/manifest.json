@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Muse Router Connector",
   "description": "Importa a sessão do muse.ai para o seu Muse Router via cookies HttpOnly.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "permissions": ["cookies", "storage"],
   "host_permissions": [
     "https://muse.ai/*",

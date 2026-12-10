@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/brand/logo.png" width="96" alt="Muse Router">
+</p>
+
 # Muse Router
 
 API local no estilo OpenAI para o **muse.ai**, usando a sessão importada pela extensão **Muse Router Connector**.
@@ -38,6 +42,7 @@ museai-router/
 | `POST /v1/videos` + polling + `/content` | ✅ vídeo real |
 | Streaming real (deltas do DOM) | ✅ chat, responses e messages |
 | Multi-conta + failover + proxy por conta | ✅ |
+| API keys por conta/modelo (escopo estrito) | ✅ |
 | Painel admin | ✅ `/admin` com login, CSRF e auditoria |
 | API key gerenciável + CORS restrito | ✅ |
 | Doação PIX (QR + copia e cola) | ✅ `/donate` |
@@ -47,6 +52,30 @@ museai-router/
 No modo `mock`, a API responde `"[mock:...] Recebi: ..."` para você testar o fluxo inteiro sem o muse.ai.
 
 > Parte da lógica foi adaptada do projeto MIT **muse2api** (https://github.com/czg86389-hub/muse2api): renovação via `/api/session`, envio pelo botão real do composer, captura por `hatch-agent-bubble-bg`, polling com Stop, anexos e abertura do viewer para pegar a imagem original.
+
+---
+
+## Screenshots
+
+| Painel | API keys por conta |
+|---|---|
+| ![Dashboard](docs/screenshots/01-dashboard.png) | ![API keys](docs/screenshots/03-api-keys.png) |
+
+| Contas | Segurança |
+|---|---|
+| ![Contas](docs/screenshots/02-contas.png) | ![Segurança](docs/screenshots/04-seguranca.png) |
+
+| Galeria | Doação PIX |
+|---|---|
+| ![Galeria](docs/screenshots/05-galeria.png) | ![Doação PIX](docs/screenshots/06-doacao-pix.png) |
+
+| Login |
+|---|
+| ![Login](docs/screenshots/07-login.png) |
+
+| Quota no muse.ai |
+|---|
+| ![Quota](docs/screenshots/08-muse-quota.png) |
 
 ---
 
@@ -268,6 +297,30 @@ curl -X PATCH http://127.0.0.1:8787/accounts/acc_xxx `
 
 O proxy vale tanto para o navegador quanto para `/api/session` e `/api/hatch/vm/wake`.
 
+### API keys por conta
+
+Crie em **Painel → API keys**. Cada key escolhe:
+
+- **contas permitidas** (vazio = todas);
+- **modelos permitidos**: chat, imagem, vídeo (vazio = todos);
+- **limite por dia** (0 = ilimitado);
+- **expiração** (opcional).
+
+A key só enxerga as contas escolhidas. Se a conta permitida estiver ocupada ou indisponível, a requisição falha com `409/429` e **não usa outra conta**. Tarefas de imagem/vídeo também ficam presas à key que as criou.
+
+A chave bruta aparece **uma única vez**; o disco guarda só o hash. Se vazar, rotacione.
+
+```bash
+curl http://127.0.0.1:8787/v1/chat/completions \
+  -H "Authorization: Bearer sk-muse-..." \
+  -H "Content-Type: application/json" \
+  -d '{"model":"muse-spark","messages":[{"role":"user","content":"Olá"}]}'
+```
+
+Também aceita `x-api-key: sk-muse-...`.
+
+A chave **master** (Painel → Segurança ou `MUSE_ROUTER_API_KEY`) continua existindo para administração e para a extensão importar cookies. Keys comuns não acessam `/admin/*` nem importam contas.
+
 ### Painel admin
 
 Abra `http://127.0.0.1:8787/admin`.
@@ -325,7 +378,9 @@ Com `stream: true`, o router lê o DOM a cada ~120ms e envia os deltas conforme 
 - Cabeçalhos de segurança: CSP, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy` e `Permissions-Policy`.
 - CORS restrito a extensões (`chrome-extension://`, `moz-extension://`) e `localhost`/`127.0.0.1`.
 - `/accounts`, `/admin/*` e ações de manutenção exigem sessão do painel **ou** API key.
-- `/v1/*` exige API key quando ela está ativada. Gere/rotacione em **Painel → Segurança**; a chave fica em `data/api_key.txt`.
+- `/v1/*` exige API key quando ela está ativada. Gere/rotacione em **Painel → Segurança** (master) ou **Painel → API keys** (por conta/modelo). A chave bruta só aparece na criação; o disco guarda o hash.
+- Keys comuns têm escopo estrito: se a conta permitida falha, a requisição retorna erro e **não vaza** para outra conta. Elas também não acessam `/admin/*` nem importam cookies.
+- Importar cookies (`/connect/muse/cookie`) exige **master key** ou sessão do painel.
 - Senha do painel em `data/admin_password.txt` (ou `MUSE_ROUTER_ADMIN_PASSWORD`). Segredo das sessões em `data/.admin_secret`.
 - Auditoria de login, renovação, proxy, API key e exclusões em `data/audit.log`.
 - O cofre fica em `data/vault.json`, criptografado com Fernet; a chave em `data/.key` (ou `MUSE_ROUTER_KEY`). **Nunca versione** `data/`.
@@ -369,7 +424,12 @@ O endpoint `POST /accounts/{id}/probe` salva screenshot/HTML da página para dep
 | POST | `/admin/logout` | não | encerra a sessão |
 | GET | `/admin/status` | sessão/API key | dados do painel |
 | POST | `/admin/password` | sessão/API key | troca a senha |
-| POST | `/admin/api-key` | sessão/API key | gera/desativa API key |
+| POST | `/admin/api-key` | sessão/API key | gera/desativa API key master |
+| GET | `/admin/keys` | sessão/API key | lista keys com escopo |
+| POST | `/admin/keys` | sessão/API key | cria key por contas/modelos |
+| PATCH | `/admin/keys/{id}` | sessão/API key | edita escopo/status |
+| POST | `/admin/keys/{id}/rotate` | sessão/API key | rotaciona a chave |
+| DELETE | `/admin/keys/{id}` | sessão/API key | remove a key |
 | GET | `/admin/audit` | sessão/API key | últimos eventos |
 | GET | `/donate` | não | página de doação PIX |
 | GET | `/donate/info` | não | BR Code PIX (copia e cola) |

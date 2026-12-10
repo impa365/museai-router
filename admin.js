@@ -5,16 +5,19 @@ const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 
 const state = {
   status: null,
+  keys: [],
   view: 'dashboard',
   mediaFilter: 'all',
   apiKey: '',
   proxyAccount: null,
+  keyEdit: null,
   audit: [],
 };
 
 const TITLES = {
   dashboard: ['Visão geral', 'Sua API OpenAI para o muse.ai.'],
   accounts: ['Contas', 'Sessões, quotas e proxies isolados.'],
+  keys: ['API keys', 'Chaves com escopo de contas e modelos.'],
   tasks: ['Tarefas', 'Imagens e vídeos em andamento e concluídos.'],
   media: ['Mídia', 'Tudo o que já foi gerado.'],
   security: ['Segurança', 'Chaves, senha e auditoria.'],
@@ -133,7 +136,7 @@ function quotaBlock(account) {
 }
 
 function accountCard(account, compact = false) {
-  const initial = esc((account.label || 'M').trim().charAt(0).toUpperCase());
+  const avatarIcon = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm0 2c-3.3 0-6 1.8-6 4v2h12v-2c0-2.2-2.7-4-6-4Z"/></svg>';
   const proxy = account.proxy && account.proxy.server
     ? esc(account.proxy.server + (account.proxy.username ? ' · ' + account.proxy.username : ''))
     : 'direto';
@@ -147,7 +150,7 @@ function accountCard(account, compact = false) {
        <button class="btn danger small" data-act="del" data-id="${esc(account.id)}">Excluir</button>`;
   return `<article class="account-card">
     <div class="account-top">
-      <div class="avatar">${initial}</div>
+      <div class="avatar">${avatarIcon}</div>
       <div class="account-name">
         <strong>${esc(account.label || account.id)}</strong>
         <span>${esc(account.id)}</span>
@@ -163,6 +166,57 @@ function accountCard(account, compact = false) {
     </div>
     <div class="account-actions">${actions}</div>
   </article>`;
+}
+
+function modelLabel(models) {
+  if (!models || !models.length) return 'todos';
+  return models.map((m) => ({ 'muse-spark': 'chat', 'muse-image': 'imagem', 'muse-video': 'vídeo' }[m] || m)).join(', ');
+}
+
+function keyAccountsLabel(key) {
+  if (!key.allowed_accounts || !key.allowed_accounts.length) return 'todas';
+  const accounts = (state.status && state.status.accounts) || [];
+  return key.allowed_accounts.map((id) => {
+    const found = accounts.find((a) => a.id === id);
+    return found ? found.label : id;
+  }).join(', ');
+}
+
+function keyCard(key) {
+  const enabled = key.enabled !== false;
+  const pill = enabled ? '<span class="pill ok">ativa</span>' : '<span class="pill err">desativada</span>';
+  const limit = key.rate_limit_per_day ? `${key.usage_count_day || 0}/${key.rate_limit_per_day} hoje` : `${key.use_count || 0} usos`;
+  const expiry = key.expires_at ? fmtDate(key.expires_at) : 'nunca';
+  return `<article class="key-card">
+    <div class="key-head">
+      <div class="key-avatar"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 7a4 4 0 1 1-3.4 6.1L5.5 19.2 4 17.7l1.2-1.2-1.5-1.5 1.5-1.5 1.5 1.5 1.1-1.1-1.5-1.5 1.5-1.5 1.5 1.5 1.8-1.8A4 4 0 0 1 15 7Zm0 2.2a1.8 1.8 0 1 0 0 3.6 1.8 1.8 0 0 0 0-3.6Z"/></svg></div>
+      <div class="key-name">
+        <strong>${esc(key.name)}</strong>
+        <span>${esc(key.masked || key.prefix || 'sk-muse…')}</span>
+      </div>
+      ${pill}
+    </div>
+    <div class="key-meta">
+      <div><b>${esc(keyAccountsLabel(key))}</b>contas</div>
+      <div><b>${esc(modelLabel(key.models))}</b>modelos</div>
+      <div><b>${esc(limit)}</b>uso</div>
+      <div><b>${esc(rel(key.last_used_at))}</b>último uso · expira ${esc(expiry)}</div>
+    </div>
+    <div class="key-actions">
+      <button class="btn ghost small" data-key-act="edit" data-id="${esc(key.id)}">Editar</button>
+      <button class="btn ghost small" data-key-act="rotate" data-id="${esc(key.id)}">Rotacionar</button>
+      <button class="btn ghost small" data-key-act="toggle" data-id="${esc(key.id)}">${enabled ? 'Desativar' : 'Ativar'}</button>
+      <button class="btn danger small" data-key-act="delete" data-id="${esc(key.id)}">Excluir</button>
+    </div>
+  </article>`;
+}
+
+function renderKeys() {
+  if (!state.keys.length) {
+    $('#keysList').innerHTML = '<div class="muted small">Nenhuma API key. Crie uma para dar acesso a alguém.</div>';
+    return;
+  }
+  $('#keysList').innerHTML = state.keys.map(keyCard).join('');
 }
 
 function taskRow(task) {
@@ -221,6 +275,7 @@ function render() {
   $('#accountsList').innerHTML = accounts.length
     ? accounts.map((a) => accountCard(a)).join('')
     : `<div class="muted small">Nenhuma conta. Importe pela extensão Muse Router Connector.</div>`;
+  renderKeys();
   $('#recentTasks').innerHTML = tasks.length
     ? tasks.slice(0, 5).map(taskRow).join('')
     : `<div class="muted small">Nenhuma tarefa ainda.</div>`;
@@ -250,8 +305,12 @@ function render() {
 }
 
 async function load() {
-  const status = await api('/admin/status');
+  const [status, keys] = await Promise.all([
+    api('/admin/status'),
+    api('/admin/keys'),
+  ]);
   state.status = status;
+  state.keys = keys.keys || [];
   render();
 }
 
@@ -324,6 +383,129 @@ async function saveProxy(value) {
     toast(value ? 'Proxy atualizado' : 'Proxy removido');
     closeProxy();
     await load();
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+function buildKeyAccountChecks(selected) {
+  const accounts = (state.status && state.status.accounts) || [];
+  $('#keyAccounts').innerHTML = accounts.length
+    ? accounts.map((a) => `<label class="check">
+        <input type="checkbox" value="${esc(a.id)}" ${selected.includes(a.id) ? 'checked' : ''}>
+        <span>${esc(a.label)} <small>${esc(a.id)}</small></span>
+      </label>`).join('')
+    : '<span class="muted small">Nenhuma conta conectada.</span>';
+}
+
+function openKeyModal(key) {
+  state.keyEdit = key ? key.id : null;
+  $('#keyModalTitle').textContent = key ? 'Editar API key' : 'Nova API key';
+  $('#keySubmit').textContent = key ? 'Salvar alterações' : 'Criar key';
+  $('#keyName').value = key ? key.name : '';
+  $('#keyRate').value = key && key.rate_limit_per_day ? key.rate_limit_per_day : 0;
+  $('#keyExpires').value = key && key.expires_at
+    ? new Date(key.expires_at * 1000).toISOString().slice(0, 10)
+    : '';
+  buildKeyAccountChecks(key ? (key.allowed_accounts || []) : []);
+  $$('#keyModels input').forEach((el) => {
+    el.checked = key ? (key.models || []).includes(el.value) : false;
+  });
+  $('#keyModal').classList.remove('hidden');
+  setTimeout(() => $('#keyName').focus(), 50);
+}
+
+function closeKeyModal() {
+  state.keyEdit = null;
+  $('#keyModal').classList.add('hidden');
+}
+
+function showRawKey(raw, hint) {
+  $('#rawKeyValue').textContent = raw;
+  $('#rawKeyHint').textContent = hint || '';
+  $('#rawKeyModal').classList.remove('hidden');
+}
+
+function closeRawKey() {
+  $('#rawKeyModal').classList.add('hidden');
+}
+
+async function submitKeyForm(event) {
+  event.preventDefault();
+  const name = $('#keyName').value.trim();
+  if (!name) return;
+  const accounts = $$('#keyAccounts input:checked').map((el) => el.value);
+  const models = $$('#keyModels input:checked').map((el) => el.value);
+  const rate = parseInt($('#keyRate').value || '0', 10) || 0;
+  const date = $('#keyExpires').value;
+  const expires = date ? Math.floor(new Date(date + 'T23:59:59').getTime() / 1000) : 0;
+  try {
+    if (state.keyEdit) {
+      await api('/admin/keys/' + state.keyEdit, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          name,
+          allowed_accounts: accounts,
+          models,
+          rate_limit_per_day: rate,
+          expires_at: expires,
+        }),
+      });
+      closeKeyModal();
+      toast('API key atualizada');
+      await load();
+    } else {
+      const result = await api('/admin/keys', {
+        method: 'POST',
+        body: JSON.stringify({
+          name,
+          allowed_accounts: accounts,
+          models,
+          rate_limit_per_day: rate,
+          expires_at: expires || null,
+        }),
+      });
+      closeKeyModal();
+      showRawKey(result.raw, 'Use em Authorization: Bearer <key> ou x-api-key.');
+      toast('API key criada');
+      await load();
+    }
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+async function handleKeyAction(action, id) {
+  const key = state.keys.find((item) => item.id === id);
+  if (!key) return;
+  try {
+    if (action === 'edit') {
+      openKeyModal(key);
+      return;
+    }
+    if (action === 'rotate') {
+      if (!confirm('Rotacionar a key ' + key.name + '? A atual deixa de funcionar.')) return;
+      const result = await api('/admin/keys/' + id + '/rotate', { method: 'POST' });
+      showRawKey(result.raw, 'A chave anterior foi invalidada.');
+      toast('Key rotacionada');
+      await load();
+      return;
+    }
+    if (action === 'toggle') {
+      await api('/admin/keys/' + id, {
+        method: 'PATCH',
+        body: JSON.stringify({ enabled: !key.enabled }),
+      });
+      toast(key.enabled ? 'Key desativada' : 'Key ativada');
+      await load();
+      return;
+    }
+    if (action === 'delete') {
+      if (!confirm('Excluir a key ' + key.name + '?')) return;
+      await api('/admin/keys/' + id, { method: 'DELETE' });
+      toast('Key excluída');
+      await load();
+    }
   } catch (error) {
     toast(error.message, true);
   }
@@ -419,6 +601,25 @@ $('#modal').addEventListener('click', (event) => {
   if (event.target.id === 'modal') closeProxy();
 });
 
+$('#newKey').addEventListener('click', () => openKeyModal(null));
+$('#keyForm').addEventListener('submit', submitKeyForm);
+$('#keyModalClose').addEventListener('click', closeKeyModal);
+$('#keyModal').addEventListener('click', (event) => {
+  if (event.target.id === 'keyModal') closeKeyModal();
+});
+$('#rawKeyClose').addEventListener('click', closeRawKey);
+$('#rawKeyModal').addEventListener('click', (event) => {
+  if (event.target.id === 'rawKeyModal') closeRawKey();
+});
+$('#copyRawKey').addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText($('#rawKeyValue').textContent);
+    toast('API key copiada');
+  } catch (e) {
+    toast('Não consegui copiar; selecione manualmente.', true);
+  }
+});
+
 $('#mediaFilter').addEventListener('click', (event) => {
   const button = event.target.closest('button[data-filter]');
   if (!button) return;
@@ -434,12 +635,18 @@ document.addEventListener('click', async (event) => {
   if (goto) { setView(goto.dataset.goto); return; }
   const action = event.target.closest('[data-act]');
   if (action) { await handleAction(action.dataset.act, action.dataset.id); return; }
+  const keyAction = event.target.closest('[data-key-act]');
+  if (keyAction) { await handleKeyAction(keyAction.dataset.keyAct, keyAction.dataset.id); return; }
   const media = event.target.closest('.media-card');
   if (media) { window.open(media.dataset.url, '_blank', 'noopener'); }
 });
 
 document.addEventListener('keydown', (event) => {
-  if (event.key === 'Escape') closeProxy();
+  if (event.key === 'Escape') {
+    closeProxy();
+    closeKeyModal();
+    closeRawKey();
+  }
 });
 
 (async function boot() {

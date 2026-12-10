@@ -7,13 +7,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
   <title>Muse Router</title>
+  <link rel="icon" type="image/svg+xml" href="/admin/assets/logo.svg">
   <link rel="stylesheet" href="/admin/assets/admin.css">
 </head>
 <body>
   <div id="login" class="login-screen">
     <div class="login-glow"></div>
     <div class="login-card">
-      <div class="brand-mark">M</div>
+      <img class="brand-mark" src="/admin/assets/logo.svg" alt="Muse Router">
       <span class="eyebrow">MUSE ROUTER</span>
       <h1>Bem-vindo de volta</h1>
       <p class="muted">Entre para gerenciar contas, quotas e gerações.</p>
@@ -31,7 +32,7 @@
   <div id="app" class="app hidden">
     <aside class="sidebar">
       <div class="brand">
-        <div class="brand-mark small">M</div>
+        <img class="brand-mark small" src="/admin/assets/logo.svg" alt="Muse Router">
         <div class="brand-text">
           <strong>Muse Router</strong>
           <span id="modePill" class="pill tiny">—</span>
@@ -46,6 +47,10 @@
         <button class="nav-item" data-view="accounts">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 11a4 4 0 1 0-2.8-6.8A4 4 0 0 0 16 11ZM8 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm8 1c-2.7 0-5 1.4-5 3.2V19h10v-2.8C21 14.4 18.7 13 16 13ZM8 14c-2.7 0-5 1.4-5 3.2V19h6v-2.8c0-.8.3-1.5.8-2.2H8Z"/></svg>
           Contas
+        </button>
+        <button class="nav-item" data-view="keys">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 7a4 4 0 1 1-3.4 6.1L5.5 19.2 4 17.7l1.2-1.2-1.5-1.5 1.5-1.5 1.5 1.5 1.1-1.1-1.5-1.5 1.5-1.5 1.5 1.5 1.8-1.8A4 4 0 0 1 15 7Zm0 2.2a1.8 1.8 0 1 0 0 3.6 1.8 1.8 0 0 0 0-3.6Z"/></svg>
+          API keys
         </button>
         <button class="nav-item" data-view="tasks">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7L8 5Z"/></svg>
@@ -143,10 +148,23 @@
             </div>
             <div class="row">
               <button id="renewAll" class="btn ghost">Renovar todas</button>
-              <button class="btn primary" data-goto="security">Gerar API key</button>
+              <button class="btn primary" data-goto="keys">Criar API key</button>
             </div>
           </div>
           <div id="accountsList" class="account-grid"></div>
+        </div>
+      </section>
+
+      <section id="view-keys" class="view">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h3>API keys</h3>
+              <p class="muted small">Cada key pode usar só as contas e modelos que você escolher.</p>
+            </div>
+            <button id="newKey" class="btn primary">Nova API key</button>
+          </div>
+          <div id="keysList" class="key-list"></div>
         </div>
       </section>
 
@@ -235,6 +253,53 @@
         <button id="proxyClear" class="btn ghost">Remover proxy</button>
         <button id="proxySave" class="btn primary">Salvar</button>
       </div>
+    </div>
+  </div>
+
+  <div id="keyModal" class="modal hidden">
+    <div class="modal-card key-modal-card">
+      <div class="panel-head">
+        <h3 id="keyModalTitle">Nova API key</h3>
+        <button id="keyModalClose" class="btn ghost small">Fechar</button>
+      </div>
+      <form id="keyForm" class="form-stack">
+        <label for="keyName">Nome</label>
+        <input id="keyName" type="text" placeholder="Ex.: João · Cursor" autocomplete="off" required>
+        <label>Contas permitidas <span class="muted small">(vazio = todas)</span></label>
+        <div id="keyAccounts" class="check-grid"></div>
+        <label>Modelos permitidos <span class="muted small">(vazio = todos)</span></label>
+        <div id="keyModels" class="check-grid">
+          <label class="check"><input type="checkbox" value="muse-spark"> Chat / texto</label>
+          <label class="check"><input type="checkbox" value="muse-image"> Imagem</label>
+          <label class="check"><input type="checkbox" value="muse-video"> Vídeo</label>
+        </div>
+        <div class="form-row">
+          <div>
+            <label for="keyRate">Limite por dia</label>
+            <input id="keyRate" type="number" min="0" value="0" placeholder="0 = ilimitado">
+          </div>
+          <div>
+            <label for="keyExpires">Expira em</label>
+            <input id="keyExpires" type="date">
+          </div>
+        </div>
+        <button class="btn primary wide" type="submit" id="keySubmit">Criar key</button>
+      </form>
+    </div>
+  </div>
+
+  <div id="rawKeyModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="panel-head">
+        <h3>Copie sua API key</h3>
+        <button id="rawKeyClose" class="btn ghost small">Fechar</button>
+      </div>
+      <p class="muted small">Ela aparece só uma vez. Guarde em local seguro.</p>
+      <div class="key-box">
+        <code id="rawKeyValue"></code>
+        <button id="copyRawKey" class="btn ghost small">Copiar</button>
+      </div>
+      <p class="hint" id="rawKeyHint"></p>
     </div>
   </div>
 

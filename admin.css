@@ -75,6 +75,7 @@ code {
   box-shadow: 0 14px 40px rgba(139, 92, 246, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.35);
 }
 .brand-mark.small { width: 40px; height: 40px; border-radius: 13px; font-size: 20px; }
+img.brand-mark { display: block; object-fit: cover; background: transparent; }
 .eyebrow {
   display: inline-block;
   font-size: 10.5px;
@@ -366,6 +367,7 @@ input:focus { border-color: rgba(139, 92, 246, 0.7); box-shadow: 0 0 0 3px rgba(
   background: linear-gradient(135deg, rgba(139, 92, 246, 0.8), rgba(34, 211, 238, 0.55));
   border: 1px solid rgba(255, 255, 255, 0.18);
 }
+.avatar svg, .key-avatar svg { width: 19px; height: 19px; fill: #fff; opacity: 0.95; }
 .account-name { min-width: 0; display: grid; gap: 1px; }
 .account-name strong { font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .account-name span { font-size: 11px; color: var(--muted-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -511,6 +513,57 @@ input:focus { border-color: rgba(139, 92, 246, 0.7); box-shadow: 0 0 0 3px rgba(
   white-space: pre-wrap;
 }
 
+/* ---------------- API keys ---------------- */
+.key-list { display: grid; gap: 12px; }
+.key-card {
+  padding: 16px;
+  border-radius: 15px;
+  border: 1px solid var(--line);
+  background: linear-gradient(180deg, rgba(26, 30, 42, 0.85), rgba(15, 17, 24, 0.9));
+  display: grid;
+  gap: 12px;
+  transition: transform 0.16s, border-color 0.16s;
+}
+.key-card:hover { transform: translateY(-2px); border-color: rgba(139, 92, 246, 0.32); }
+.key-head { display: flex; align-items: center; gap: 11px; min-width: 0; }
+.key-avatar {
+  flex: 0 0 auto;
+  width: 38px;
+  height: 38px;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  font-weight: 800;
+  font-size: 15px;
+  color: #fff;
+  background: linear-gradient(135deg, rgba(139, 92, 246, 0.8), rgba(34, 211, 238, 0.55));
+  border: 1px solid rgba(255, 255, 255, 0.18);
+}
+.key-name { min-width: 0; display: grid; gap: 1px; }
+.key-name strong { font-size: 14px; }
+.key-name span { font-size: 11px; color: var(--muted-2); font-family: "JetBrains Mono", ui-monospace, monospace; }
+.key-head .pill { margin-left: auto; }
+.key-meta { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; font-size: 11.5px; color: var(--muted); }
+.key-meta b { display: block; color: var(--text); font-weight: 600; font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.key-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.key-modal-card { max-width: 640px; }
+.form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.check-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 8px;
+  max-height: 180px;
+  overflow: auto;
+  padding: 10px;
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  background: rgba(0, 0, 0, 0.22);
+}
+.check { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--text); cursor: pointer; }
+.check input { accent-color: var(--accent); width: 15px; height: 15px; }
+.check small { color: var(--muted-2); font-family: "JetBrains Mono", ui-monospace, monospace; }
+.key-meta .muted { color: var(--muted-2); }
+
 /* ---------------- Modal / toast ---------------- */
 .modal {
   position: fixed;
@@ -575,4 +628,6 @@ input:focus { border-color: rgba(139, 92, 246, 0.7); box-shadow: 0 0 0 3px rgba(
   .account-grid { grid-template-columns: 1fr; }
   .task-row { grid-template-columns: 1fr 0.7fr 0.9fr 1.4fr; }
   .task-row .prompt { display: none; }
+  .key-meta { grid-template-columns: 1fr 1fr; }
+  .form-row { grid-template-columns: 1fr; }
 }
