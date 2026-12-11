@@ -17,7 +17,9 @@ API local no estilo OpenAI para o **muse.ai**, usando a sessão importada pela e
 >
 > **⚠️ ATENÇÃO:** projeto para usar **serviço pago de IA via sessão de navegador**. Não é uma API oficial. Use uma conta secundária e leia o aviso completo em [DISCLAIMER.md](DISCLAIMER.md).
 
-**Site do projeto:** [muserouter.impa365.com](https://muserouter.impa365.com) · [GitHub](https://github.com/impa365/museai-router)
+**Site do projeto:** [muserouter.impa365.com](https://muserouter.impa365.com) · [GitHub](https://github.com/impa365/museai-router) · [WhatsApp](https://chat.whatsapp.com/FZymmIeXUoMKAriCJzUBvD)
+
+[![Grupo no WhatsApp](https://img.shields.io/badge/WhatsApp-Muse%20Router%20%7C%20IMPA%20365-25D366?logo=whatsapp&logoColor=white)](https://chat.whatsapp.com/FZymmIeXUoMKAriCJzUBvD)
 
 ```text
 Extensão (cookies HttpOnly) → POST /connect/muse/cookie → cofre criptografado
@@ -523,6 +525,14 @@ O endpoint `POST /accounts/{id}/probe` salva screenshot/HTML da página para dep
 | GET | `/v1/media/{name}` | não | serve imagem/vídeo gerado |
 
 \* `/v1/*` exige API key **somente se ela estiver ativada** (Painel → Segurança). `/accounts` e `/admin/*` sempre exigem sessão do painel ou API key.
+
+---
+
+## Comunidade
+
+Dúvidas, ideias e setups: entra no grupo **Muse Router | IMPA 365** no WhatsApp.
+
+[Entrar no grupo →](https://chat.whatsapp.com/FZymmIeXUoMKAriCJzUBvD)
 
 ---
 

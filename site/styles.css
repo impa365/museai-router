@@ -102,6 +102,15 @@ code {
 .btn.primary:hover { filter: brightness(1.08); }
 .btn.small { min-height: 36px; padding: 7px 13px; font-size: 12.5px; border-radius: 10px; }
 .btn.ghost { background: transparent; }
+.btn.whatsapp {
+  border-color: #25d366;
+  background: #25d366;
+  color: #062b16;
+  font-weight: 750;
+  box-shadow: 0 12px 30px rgba(37, 211, 102, 0.22);
+}
+.btn.whatsapp:hover { border-color: #2ee06f; background: #2ee06f; color: #062b16; }
+.btn.whatsapp svg { width: 18px; height: 18px; }
 .arrow { opacity: 0.7; }
 
 /* ---------------- Nav ---------------- */
@@ -426,6 +435,27 @@ code {
   font-weight: 650;
 }
 
+/* ---------------- Comunidade ---------------- */
+.community-card {
+  display: grid;
+  grid-template-columns: 1.35fr 0.65fr;
+  gap: 28px;
+  align-items: center;
+  padding: 30px 36px;
+  border-radius: 26px;
+  border: 1px solid rgba(37, 211, 102, 0.38);
+  background:
+    radial-gradient(700px 300px at 0% 0%, rgba(37, 211, 102, 0.18), transparent 60%),
+    radial-gradient(500px 300px at 100% 100%, rgba(34, 211, 238, 0.08), transparent 60%),
+    linear-gradient(135deg, rgba(17, 37, 27, 0.96), rgba(10, 16, 14, 0.96));
+  box-shadow: var(--shadow);
+}
+.community-card .eyebrow { color: #7ef0a9; }
+.community-card h2 { margin: 10px 0 10px; font-size: clamp(1.6rem, 2.8vw, 2.3rem); letter-spacing: -0.035em; line-height: 1.15; }
+.community-card p { margin: 0; color: #b7d8c4; font-size: 14px; max-width: 640px; }
+.community-card strong { color: #eafff2; }
+.community-actions { display: flex; justify-content: flex-end; }
+
 /* ---------------- Doação ---------------- */
 .donate { padding-top: 20px; }
 .donate-grid { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 34px; align-items: center; }
@@ -587,6 +617,8 @@ code {
   .footer-links { margin-left: 0; }
   .footer-grid { gap: 16px; }
   .license-card { padding: 26px; }
+  .community-card { grid-template-columns: 1fr; padding: 26px; }
+  .community-actions { justify-content: flex-start; }
 }
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }

@@ -2,6 +2,10 @@
 
 Obrigado por querer contribuir. O projeto é aberto, mas mantém um modelo **dual license**: AGPL-3.0 para a comunidade e licença comercial para quem precisa de uso fechado.
 
+## Comunidade
+
+Dúvidas rápidas, ideias e conversa com outros usuários: [grupo **Muse Router | IMPA 365** no WhatsApp](https://chat.whatsapp.com/FZymmIeXUoMKAriCJzUBvD).
+
 ## Antes de abrir um PR
 
 1. Abra uma issue descrevendo o problema ou a ideia.
