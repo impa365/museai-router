@@ -17,3 +17,6 @@ venv/
 site-deploy.tar.gz
 site-preview.log
 site-preview.err
+
+# Deploy local (não versionar)
+deploy/

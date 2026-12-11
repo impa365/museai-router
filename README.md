@@ -32,7 +32,6 @@ museai-router/
   requirements.txt
   extension/        # extensão Chrome "Muse Router Connector"
   site/             # landing page estática (muserouter.impa365.com)
-  deploy/           # script de publicação no servidor
   data/             # cofre, cookies e mídia gerada (NÃO versionado)
 ```
 
