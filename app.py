@@ -53,9 +53,14 @@ from pix import (
 from threads import ThreadStore
 from vault import CookieVault
 
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 MODE = os.environ.get("MUSE_ROUTER_MODE", "mock").strip().lower()
 KEEPALIVE_INTERVAL = int(os.environ.get("MUSE_ROUTER_KEEPALIVE_SECONDS", "900"))
+# O muse.ai entrega no máximo 60s por geração; acima disso ele pergunta se pode
+# continuar, e a automação não responde essa pergunta (a tarefa ficaria presa).
+MAX_VIDEO_SECONDS = int(os.environ.get("MUSE_ROUTER_MAX_VIDEO_SECONDS", "60"))
+# Tarefas assíncronas esperam a conta ficar livre em vez de morrer com 409.
+MEDIA_QUEUE_WAIT = float(os.environ.get("MUSE_ROUTER_MEDIA_QUEUE_SECONDS", "3600"))
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
@@ -206,6 +211,14 @@ def _login_rate_check(ip: str) -> None:
         _LOGIN_ATTEMPTS[ip] = attempts
 
 
+class AccountsBusy(RuntimeError):
+    """Há conta configurada, mas todas estão em uso além do tempo de espera."""
+
+    def __init__(self, retry_after: int = 30) -> None:
+        self.retry_after = retry_after
+        super().__init__("muse_accounts_busy")
+
+
 class AccountPool:
     """Empréstimo exclusivo por conta: evita duas requisições na mesma sessão."""
 
@@ -215,11 +228,11 @@ class AccountPool:
 
     def acquire(self, account_id: str | None = None,
                 exclude: set[str] | None = None,
-                timeout: float = 300.0,
+                wait: float = 300.0,
                 allowed: set[str] | None = None) -> dict[str, Any] | None:
         exclude = set(exclude or [])
         allowed_ids = set(allowed or [])
-        deadline = time.time() + timeout
+        deadline = time.time() + wait
         with self.cond:
             eligible = []
             for item in vault.list_accounts():
@@ -262,7 +275,8 @@ class AccountPool:
                     return pick
                 remaining = deadline - time.time()
                 if remaining <= 0:
-                    return None
+                    # Conta existe, mas está ocupada: 429 (tente de novo), não 409 (sem conta).
+                    raise AccountsBusy(int(min(60, max(5, wait))))
                 self.cond.wait(min(1.0, remaining))
 
     def release(self, account_id: str) -> None:
@@ -282,8 +296,15 @@ class AccountAuthError(MuseAuthError):
 
 def _acquire(account_id: str | None = None,
              exclude: set[str] | None = None,
-             allowed: set[str] | None = None) -> dict[str, Any]:
-    acc = POOL.acquire(account_id, exclude, allowed=allowed)
+             allowed: set[str] | None = None,
+             wait: float = 300.0) -> dict[str, Any]:
+    try:
+        acc = POOL.acquire(account_id, exclude, wait=wait, allowed=allowed)
+    except AccountsBusy as exc:
+        raise HTTPException(
+            status_code=429, detail="muse_accounts_busy",
+            headers={"Retry-After": str(exc.retry_after)},
+        ) from exc
     if not acc:
         raise HTTPException(status_code=409, detail="no_muse_account_available")
     try:
@@ -298,35 +319,51 @@ def _acquire(account_id: str | None = None,
 
 
 def _acquire_working(account_id: str | None = None,
-                     allowed: set[str] | None = None) -> dict[str, Any]:
+                     allowed: set[str] | None = None,
+                     wait: float = 300.0) -> dict[str, Any]:
     """Adquire uma conta que também passou pela renovação; tenta outra se preciso."""
     tried: set[str] = set()
     last: Exception | None = None
     for _ in range(2):
         try:
-            return _acquire(account_id if not tried else None, exclude=tried, allowed=allowed)
+            return _acquire(account_id if not tried else None, exclude=tried,
+                            allowed=allowed, wait=wait)
         except AccountAuthError as exc:
             tried.add(exc.account_id)
             last = exc
+        except HTTPException:
+            # Sem outra conta para tentar: mostra a causa real (401/429), não um 409 genérico.
+            if last is not None:
+                raise last from None
+            raise
     if last is not None:
         raise last
     raise HTTPException(status_code=409, detail="no_muse_account_available")
 
 
 def _run_with_failover(fn, account_id: str | None = None,
-                       allowed: set[str] | None = None):
+                       allowed: set[str] | None = None,
+                       wait: float = 300.0,
+                       on_start=None):
     """Executa fn(account) e, se a conta falhar, tenta outra uma vez."""
     tried: set[str] = set()
     last: Exception | None = None
     for _ in range(2):
         try:
-            acc = _acquire(account_id if not tried else None, exclude=tried, allowed=allowed)
+            acc = _acquire(account_id if not tried else None, exclude=tried,
+                           allowed=allowed, wait=wait)
         except AccountAuthError as exc:
             tried.add(exc.account_id)
             last = exc
             continue
+        except HTTPException:
+            if last is not None:
+                raise last from None
+            raise
         tried.add(acc["id"])
         try:
+            if on_start:
+                on_start(acc)
             result = fn(acc)
             vault.mark(acc["id"], True, "")
             _persist_result_cookies(acc["id"], result)
@@ -459,6 +496,25 @@ def _scope(request: Request) -> dict[str, Any]:
 def _allowed_accounts(scope: dict[str, Any]) -> set[str] | None:
     values = scope.get("allowed_accounts") or []
     return set(values) if values else None
+
+
+def _check_scope_accounts(allowed: set[str] | None) -> None:
+    """Key presa a uma conta que foi reimportada (id novo) nunca acha a conta.
+
+    Sem esta checagem a tarefa nasce, falha com 409 genérico e o painel não
+    explica que o problema é o escopo da key.
+    """
+    if not allowed:
+        return
+    existentes = {a["id"] for a in vault.list_accounts()}
+    if not (allowed & existentes):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "api_key_account_scope_invalid: esta API key aponta para uma conta "
+                "que não existe mais; edite a key no painel e selecione a conta atual"
+            ),
+        )
 
 
 def _check_model(scope: dict[str, Any], capability: str) -> None:
@@ -812,6 +868,10 @@ def _run_session(fn, account_id: str | None = None,
             tried.add(exc.account_id)
             last = exc
             continue
+        except HTTPException:
+            if last is not None:
+                raise last from None
+            raise
         tried.add(acc["id"])
         try:
             result = fn(acc)
@@ -993,9 +1053,12 @@ def account_quota(account_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="account_not_found")
     if MODE != "playwright":
         raise HTTPException(status_code=400, detail="quota_requires_playwright_mode")
-    acc = POOL.acquire(account_id, timeout=60)
+    try:
+        acc = POOL.acquire(account_id, wait=60)
+    except AccountsBusy:
+        raise HTTPException(status_code=409, detail="account_busy") from None
     if not acc:
-        raise HTTPException(status_code=409, detail="account_busy")
+        raise HTTPException(status_code=404, detail="account_not_found")
     try:
         sealed = vault.unseal(acc)
         quota = client.quota(acc, sealed)
@@ -1587,7 +1650,9 @@ def _image_response(req: ImageRequest, res: dict[str, Any]) -> dict[str, Any]:
 
 def _run_media(prompt: str, kind: str, timeout: int, refs: list[Any],
                account_id: str | None,
-               allowed: set[str] | None = None) -> dict[str, Any]:
+               allowed: set[str] | None = None,
+               wait: float = 300.0,
+               on_start=None) -> dict[str, Any]:
     try:
         return _run_with_failover(
             lambda acc: client.generate(
@@ -1595,6 +1660,8 @@ def _run_media(prompt: str, kind: str, timeout: int, refs: list[Any],
             ),
             account_id,
             allowed=allowed,
+            wait=wait,
+            on_start=on_start,
         )
     except MuseAuthError as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
@@ -1611,6 +1678,7 @@ def images_generations(req: ImageRequest, request: Request):
     scope = _scope(request)
     _check_model(scope, "muse-image")
     allowed = _allowed_accounts(scope)
+    _check_scope_accounts(allowed)
     refs = _reference_list(req)
     prompt = _build_image_prompt(req, bool(refs))
     timeout = int(req.timeout or 240)
@@ -1646,7 +1714,10 @@ def _create_image_task(req: ImageRequest, prompt: str, refs: list[Any],
             TASKS[task_id].update(status="processing", progress=15, updated_at=int(time.time()))
             _save_tasks()
         try:
-            res = _run_media(prompt, "image", int(req.timeout or 240), refs, req.account_id, allowed=allowed)
+            res = _run_media(
+                prompt, "image", int(req.timeout or 240), refs, req.account_id,
+                allowed=allowed, wait=MEDIA_QUEUE_WAIT,
+            )
             item = _image_response(req, res)["data"][0]
             with TASKS_LOCK:
                 TASKS[task_id].update(
@@ -1672,6 +1743,7 @@ def create_image_task(req: ImageRequest, request: Request):
     scope = _scope(request)
     _check_model(scope, "muse-image")
     allowed = _allowed_accounts(scope)
+    _check_scope_accounts(allowed)
     key_id = None if scope.get("master") else scope.get("id")
     refs = _reference_list(req)
     prompt = _build_image_prompt(req, bool(refs))
@@ -1708,6 +1780,7 @@ async def images_edits(request: Request):
     scope = _scope(request)
     _check_model(scope, "muse-image")
     allowed = _allowed_accounts(scope)
+    _check_scope_accounts(allowed)
 
     if "multipart/form-data" in content_type:
         form = await request.form(max_files=MAX_REFS, max_fields=20)
@@ -1765,6 +1838,13 @@ async def images_edits(request: Request):
     return _image_response(req, res)
 
 
+def _error_text(exc: Exception) -> str:
+    """Erro legível para a tarefa: mantém o código HTTP quando houver."""
+    if isinstance(exc, HTTPException):
+        return f"{exc.status_code} {exc.detail}"
+    return f"{type(exc).__name__}: {exc}"
+
+
 def _create_video_task(prompt: str, refs: list[Any], timeout: int,
                        account_id: str | None,
                        allowed: set[str] | None = None,
@@ -1776,27 +1856,36 @@ def _create_video_task(prompt: str, refs: list[Any], timeout: int,
         "object": "video.task",
         "kind": "video",
         "status": "queued",
-        "progress": 0,
+        "progress": 5,
         "created_at": int(time.time()),
         "updated_at": int(time.time()),
         "prompt": prompt,
         "key_id": key_id,
+        "status_detail": "Aguardando a conta do muse.ai ficar livre",
     }
     with TASKS_LOCK:
         TASKS[task_id] = task
         _save_tasks()
 
-    def worker():
+    def iniciou(acc):
         with TASKS_LOCK:
-            TASKS[task_id].update(status="processing", progress=15, updated_at=int(time.time()))
+            TASKS[task_id].update(
+                status="processing", progress=25, updated_at=int(time.time()),
+                status_detail="Gerando no muse.ai",
+            )
             _save_tasks()
+
+    def worker():
         try:
-            res = _run_media(prompt, "video", timeout, refs, account_id, allowed=allowed)
+            res = _run_media(
+                prompt, "video", timeout, refs, account_id, allowed=allowed,
+                wait=MEDIA_QUEUE_WAIT, on_start=iniciou,
+            )
             url = _media_url(res["filename"])
             with TASKS_LOCK:
                 TASKS[task_id].update(
                     status="completed", progress=100, updated_at=int(time.time()),
-                    url=url, video={"url": url},
+                    status_detail="Pronto", url=url, video={"url": url},
                     result={"url": url, "filename": res["filename"],
                             "bytes": res["size"], "kind": res["kind"],
                             "width": res.get("w"), "height": res.get("h")},
@@ -1805,12 +1894,29 @@ def _create_video_task(prompt: str, refs: list[Any], timeout: int,
         except Exception as exc:  # noqa: BLE001
             with TASKS_LOCK:
                 TASKS[task_id].update(
-                    status="failed", updated_at=int(time.time()), error=str(exc),
+                    status="failed", updated_at=int(time.time()),
+                    error=_error_text(exc),
+                    status_detail="Falhou",
                 )
                 _save_tasks()
 
     threading.Thread(target=worker, daemon=True).start()
     return task
+
+
+def _video_duration(req: VideoRequest) -> int:
+    duration = int(req.duration or 6)
+    if duration < 1:
+        duration = 6
+    if duration > MAX_VIDEO_SECONDS:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"muse_video_max_duration: o muse.ai gera até {MAX_VIDEO_SECONDS}s "
+                "por vídeo; reduza a duração ou divida em partes"
+            ),
+        )
+    return duration
 
 
 @app.post("/v1/videos", dependencies=[Depends(require_key)])
@@ -1821,14 +1927,18 @@ def create_video(req: VideoRequest, request: Request):
     scope = _scope(request)
     _check_model(scope, "muse-video")
     allowed = _allowed_accounts(scope)
+    _check_scope_accounts(allowed)
     key_id = None if scope.get("master") else scope.get("id")
     refs = _reference_list(req)
+    req.duration = _video_duration(req)
     prompt = _build_video_prompt(req, bool(refs))
     task = _create_video_task(
         prompt, refs, int(req.timeout or 600), req.account_id,
         allowed=allowed, key_id=key_id,
     )
-    return {k: task[k] for k in ("id", "task_id", "object", "status", "progress", "created_at")}
+    return {k: task[k] for k in (
+        "id", "task_id", "object", "status", "progress", "status_detail", "created_at",
+    )}
 
 
 @app.get("/v1/videos/{task_id}", dependencies=[Depends(require_key)])

@@ -272,10 +272,13 @@ curl -L http://127.0.0.1:8787/v1/videos/task_.../content -o video.mp4
 ```
 
 - `images`: imagem inicial ou referências (data URL/URL/base64).
+- **Duração máxima: 60s por geração.** É o limite do próprio muse.ai. Acima disso a tarefa é recusada com `400 muse_video_max_duration` (o muse.ai pararia em 60s e perguntaria se pode continuar; a automação não responde essa pergunta e ficaria presa). Para um vídeo maior, gere em partes e junte fora do router.
+- `resolution` e `size` são pedidos em texto ao muse.ai; o router **não** limita nem reamostra a resolução — ele baixa o arquivo original que o muse.ai entregar.
 - A duração real pode variar (pedimos 5s e o muse.ai entregou 10s).
 - O vídeo fica em `data/media/` e é servido em `/v1/media/{arquivo}`.
+- Tarefas de imagem/vídeo ficam em `queued` esperando a conta livre (até 1h por padrão, `MUSE_ROUTER_MEDIA_QUEUE_SECONDS`). O campo `status_detail` diz o que está acontecendo.
 
-> O mesmo Chromium atende chat, imagem e vídeo, então as requisições são serializadas. Um vídeo em andamento bloqueia chats até terminar.
+> O mesmo Chromium atende chat, imagem e vídeo, então as requisições são serializadas. Um vídeo em andamento bloqueia chats até terminar. Se todas as contas estiverem ocupadas além da espera, a API responde `429 muse_accounts_busy` com `Retry-After` — não é falta de conta nem erro de resolução.
 
 ### URL pública
 
@@ -321,7 +324,9 @@ Crie em **Painel → API keys**. Cada key escolhe:
 - **limite por dia** (0 = ilimitado);
 - **expiração** (opcional).
 
-A key só enxerga as contas escolhidas. Se a conta permitida estiver ocupada ou indisponível, a requisição falha com `409/429` e **não usa outra conta**. Tarefas de imagem/vídeo também ficam presas à key que as criou.
+A key só enxerga as contas escolhidas. Se a conta permitida estiver ocupada, a requisição espera e, se estourar a espera, falha com `429 muse_accounts_busy`; se não houver conta válida, falha com `409 no_muse_account_available`. Em nenhum caso usa outra conta. Se a conta do muse.ai foi reimportada (id novo), a key antiga aponta para um id que não existe mais: o router responde `409 api_key_account_scope_invalid` e basta editar a key no painel. Tarefas de imagem/vídeo também ficam presas à key que as criou.
+
+Variáveis úteis: `MUSE_ROUTER_MAX_VIDEO_SECONDS` (padrão 60), `MUSE_ROUTER_MEDIA_QUEUE_SECONDS` (padrão 3600).
 
 A chave bruta aparece **uma única vez**; o disco guarda só o hash. Se vazar, rotacione.
 

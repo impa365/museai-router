@@ -223,10 +223,11 @@ function taskRow(task) {
   const cls = task.status === 'completed' ? 'ok' : task.status === 'failed' ? 'err' : 'warn';
   const url = task.url || (task.result && task.result.url) || '';
   const link = url ? `<a href="${esc(url)}" target="_blank" rel="noopener">abrir</a>` : '<span class="muted">—</span>';
+  const detalhe = task.error || task.status_detail || '';
   return `<div class="task-row">
     <span class="id">${esc(task.id)}</span>
     <span>${esc(task.kind || '—')}</span>
-    <span><span class="pill ${cls} tiny">${esc(task.status)}</span></span>
+    <span><span class="pill ${cls} tiny" title="${esc(detalhe)}">${esc(task.status)}</span></span>
     <span class="prompt" title="${esc(task.prompt || '')}">${esc(task.prompt || '—')}</span>
     <span class="result">${link}</span>
     <span class="when">${esc(rel(task.created_at))}</span>
