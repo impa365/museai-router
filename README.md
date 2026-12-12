@@ -264,7 +264,7 @@ curl -X POST http://127.0.0.1:8787/v1/videos `
   -d '{\"prompt\":\"Um barco de papel em um lago ao pôr do sol\",\"duration\":5,\"size\":\"16:9\"}'
 ```
 
-Resposta imediata: `{"id":"task_...","status":"processing"}`. Consulte:
+Resposta imediata: `{"id":"task_...","status":"queued","status_detail":"Aguardando a conta do muse.ai ficar livre"}` (ou `processing`, se a conta já estava livre). Consulte:
 
 ```powershell
 curl http://127.0.0.1:8787/v1/videos/task_...
