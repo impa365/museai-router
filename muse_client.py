@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import queue
+import re
 import threading
 import time
 from pathlib import Path
@@ -355,35 +356,74 @@ def normalize_reference(value: Any) -> tuple[bytes, str]:
 
 
 _ATT_JS = r"""() => {
-  const list = []; const seen = new Set();
-  const addEl = (el, tid) => {
-    if (!el || seen.has(el)) return;
-    seen.add(el);
+  const list = []; const seenEl = new Set(); const seenSrc = new Set();
+  const abs = (u) => {
+    if (!u) return '';
+    try { return new URL(u, location.href).href; } catch (e) { return String(u); }
+  };
+  const label = (el) => ((el && (el.getAttribute('aria-label') || el.innerText)) || '')
+    .trim().replace(/\s+/g, ' ').slice(0, 120);
+  const collect = (el, tid) => {
+    if (!el || seenEl.has(el)) return;
+    seenEl.add(el);
     if (el.closest('form, [class*=chat-user-bubble], [class*="group/msg"]')) return;
-    const v = el.querySelector('video') || (el.tagName === 'VIDEO' ? el : null);
-    const img = el.querySelector('img') || (el.tagName === 'IMG' ? el : null);
-    const isVid = (tid || '').includes('video') || !!v;
-    const primary = isVid ? (v || img) : (img || v);
-    const src = primary ? (primary.currentSrc || primary.src || '') : '';
-    if (src && !seen.has(src)) {
-      seen.add(src);
-      list.push({
-        tid: tid || el.getAttribute('data-testid') || (isVid ? 'video' : 'image'),
-        hasVideo: !!v, hasImg: !!img, src,
-        vSrc: v ? (v.currentSrc || v.src || '') : '',
-        iSrc: img ? (img.currentSrc || img.src || '') : '',
-        w: primary ? (primary.videoWidth || primary.naturalWidth || 0) : 0,
-        h: primary ? (primary.videoHeight || primary.naturalHeight || 0) : 0,
-      });
-    }
+    const vids = [...el.querySelectorAll('video')];
+    if (el.tagName === 'VIDEO') vids.unshift(el);
+    const imgs = [...el.querySelectorAll('img')];
+    if (el.tagName === 'IMG') imgs.unshift(el);
+    const fontes = [];
+    vids.forEach((v) => {
+      [v.currentSrc, v.src, v.getAttribute('data-src')].filter(Boolean)
+        .forEach((u) => fontes.push(abs(u)));
+      v.querySelectorAll('source').forEach((s) => { if (s.src) fontes.push(abs(s.src)); });
+    });
+    const vSrc = fontes.find((u) => u && !u.startsWith('blob:')) || fontes.find(Boolean) || '';
+    const poster = vids.map((v) => abs(v.poster)).find(Boolean) || '';
+    const iSrc = imgs.map((i) => abs(i.currentSrc || i.src))
+      .find((s) => s && !/avatar|emoji/i.test(s)) || '';
+    const links = [...el.querySelectorAll('a[href]')].map((a) => ({
+      href: abs(a.href), download: a.hasAttribute('download'), text: label(a),
+    })).filter((l) => /\.(mp4|webm|mov|m3u8)(\?|$)/i.test(l.href)
+      || l.download || /download|baixar|save/i.test(l.text)).slice(0, 8);
+    const buttons = [...el.querySelectorAll('button,[role=button]')].map((b) => ({
+      label: label(b), testid: b.getAttribute('data-testid') || '',
+    })).filter((b) => /download|baixar|save|play|assistir|open|abrir|expand|fullscreen|tela cheia/i
+      .test(b.label + ' ' + b.testid)).slice(0, 8);
+    const dica = ((tid || '') + ' ' + (el.className || '') + ' '
+      + (el.getAttribute('aria-label') || '')).toLowerCase();
+    const isVideo = vids.length > 0 || /video|reel|movie|player/.test(dica)
+      || links.some((l) => /\.(mp4|webm|mov)/i.test(l.href));
+    const primary = vSrc || iSrc || poster || (links[0] && links[0].href) || '';
+    if (!primary || seenSrc.has(primary)) return;
+    seenSrc.add(primary);
+    const midia = vids[0] || imgs[0] || null;
+    list.push({
+      tid: tid || el.getAttribute('data-testid') || (isVideo ? 'video' : 'image'),
+      testid: el.getAttribute('data-testid') || '',
+      hasVideo: vids.length > 0, hasImg: imgs.length > 0,
+      src: primary, vSrc, iSrc, poster,
+      kind: vSrc ? 'video' : (links.length ? 'link' : 'preview'),
+      w: midia ? (midia.videoWidth || midia.naturalWidth || 0) : 0,
+      h: midia ? (midia.videoHeight || midia.naturalHeight || 0) : 0,
+      links, buttons, videoCount: vids.length,
+    });
   };
   document.querySelectorAll('[data-testid^="hatch-chat-attachment-presentation-"]')
-    .forEach((a) => addEl(a, a.getAttribute('data-testid')));
-  document.querySelectorAll('div[class*="hatch-agent-bubble-bg"] img, div[class*="hatch-agent-bubble-bg"] video')
-    .forEach((m) => {
-      const s = m.currentSrc || m.src || '';
-      if (s && !s.includes('avatar') && !s.includes('emoji')) addEl(m.parentElement || m, 'agent-media');
-    });
+    .forEach((a) => collect(a, a.getAttribute('data-testid')));
+  document.querySelectorAll('div[class*="hatch-agent-bubble-bg"] video, div[class*="hatch-agent-bubble-bg"] img')
+    .forEach((m) => collect(
+      m.closest('[data-testid^="hatch-chat-attachment-presentation-"]')
+        || m.closest('div[class*="hatch-agent-bubble-bg"]') || m.parentElement,
+      'agent-media'));
+  document.querySelectorAll('div[class*="hatch-agent-bubble-bg"] a[href]').forEach((a) => {
+    if (/\.(mp4|webm|mov)(\?|$)/i.test(a.href) || a.hasAttribute('download')) {
+      collect(a.closest('[data-testid^="hatch-chat-attachment-presentation-"]')
+        || a.closest('div[class*="hatch-agent-bubble-bg"]') || a.parentElement, 'agent-link');
+    }
+  });
+  document.querySelectorAll('video').forEach((v) => collect(
+    v.closest('[data-testid^="hatch-chat-attachment-presentation-"]') || v.parentElement,
+    'page-video'));
   return JSON.stringify(list);
 }"""
 
@@ -437,6 +477,80 @@ _OPEN_VIEWER_JS = r"""(src) => {
   return 'clicked';
 }"""
 
+_DIAG_JS = r"""() => {
+  const limpo = (s, n) => String(s || '').replace(/\s+/g, ' ').trim().slice(0, n);
+  const abs = (u) => { if (!u) return ''; try { return new URL(u, location.href).href; } catch (e) { return String(u); } };
+  const videos = [...document.querySelectorAll('video')].slice(-30).map((v) => ({
+    src: abs(v.currentSrc || v.src || ''), poster: abs(v.poster || ''),
+    sources: [...v.querySelectorAll('source')].map((s) => abs(s.src)).filter(Boolean),
+    w: v.videoWidth || 0, h: v.videoHeight || 0, ready: v.readyState || 0,
+    paused: !!v.paused, testid: v.getAttribute('data-testid') || '',
+    classe: limpo(v.className, 160),
+  }));
+  const imagens = [...document.querySelectorAll('img')]
+    .filter((i) => !/avatar|emoji/i.test(i.currentSrc || i.src || ''))
+    .slice(-40).map((i) => ({
+      src: abs(i.currentSrc || i.src || ''), w: i.naturalWidth || 0, h: i.naturalHeight || 0,
+      testid: i.getAttribute('data-testid') || '', classe: limpo(i.className, 120),
+    }));
+  const links = [...document.querySelectorAll('a[href]')].map((a) => ({
+    href: abs(a.href), download: a.hasAttribute('download'), texto: limpo(a.innerText, 100),
+  })).filter((l) => /\.(mp4|webm|mov|m3u8)(\?|$)/i.test(l.href)
+    || l.download || /download|baixar|save/i.test(l.texto)).slice(-30);
+  const botoes = [...document.querySelectorAll('button,[role=button]')].map((b) => ({
+    label: limpo(b.getAttribute('aria-label') || b.innerText, 100),
+    testid: b.getAttribute('data-testid') || '',
+  })).filter((b) => /download|baixar|save|play|assistir|open|abrir|expand|fullscreen/i
+    .test(b.label + ' ' + b.testid)).slice(-40);
+  const dialogos = [...document.querySelectorAll('[role=dialog],[aria-modal=true]')]
+    .slice(-3).map((d) => limpo(d.innerText, 2000));
+  const recursos = performance.getEntriesByType('resource')
+    .map((e) => e.name || '').filter((u) => /\.(mp4|webm|mov|m3u8)(\?|$)/i.test(u)).slice(-40);
+  const bolhas = [...document.querySelectorAll('div[class*="hatch-agent-bubble-bg"]')]
+    .slice(-3).map((b) => limpo(b.innerText, 2000));
+  return JSON.stringify({
+    url: location.href, title: document.title,
+    videos, imagens, links, botoes, dialogos, recursos, bolhas,
+    corpo: limpo(document.body ? document.body.innerText : '', 2000),
+  });
+}"""
+
+_OPEN_VIDEO_JS = r"""(arg) => {
+  const { tid, src } = arg || {};
+  const caixas = [...document.querySelectorAll('[data-testid^="hatch-chat-attachment-presentation-"]')];
+  let box = tid ? caixas.find((b) => b.getAttribute('data-testid') === tid) : null;
+  if (!box && src) {
+    box = caixas.find((b) => [...b.querySelectorAll('video,img')]
+      .some((m) => (m.currentSrc || m.src || '') === src));
+  }
+  if (!box) box = caixas[caixas.length - 1] || null;
+  if (!box) return 'no-box';
+  const midia = box.querySelector('video,img');
+  const alvo = (midia && (midia.closest('button,[role=button]') || midia))
+    || box.querySelector('button,[role=button]');
+  if (!alvo) return 'no-click';
+  try { alvo.click(); return 'clicked'; } catch (e) { return 'erro:' + e; }
+}"""
+
+_VIEWER_MEDIA_JS = r"""() => {
+  const abs = (u) => { if (!u) return ''; try { return new URL(u, location.href).href; } catch (e) { return String(u); } };
+  const videos = [...document.querySelectorAll('video')].map((v) => ({
+    src: abs(v.currentSrc || v.src || ''),
+    sources: [...v.querySelectorAll('source')].map((s) => abs(s.src)).filter(Boolean),
+    poster: abs(v.poster || ''), w: v.videoWidth || 0, h: v.videoHeight || 0,
+    ready: v.readyState || 0, dialogo: !!v.closest('[role=dialog],[aria-modal=true]'),
+  }));
+  const links = [...document.querySelectorAll('a[href]')].map((a) => ({
+    href: abs(a.href), download: a.hasAttribute('download'),
+    texto: (a.innerText || '').trim().slice(0, 100),
+  })).filter((l) => /\.(mp4|webm|mov)(\?|$)/i.test(l.href) || l.download);
+  const botoes = [...document.querySelectorAll('button,[role=button]')].map((b) => ({
+    label: (b.getAttribute('aria-label') || b.innerText || '').trim().slice(0, 100),
+    testid: b.getAttribute('data-testid') || '',
+  })).filter((b) => /download|baixar|save/i.test(b.label + ' ' + b.testid));
+  return JSON.stringify({ videos, links, botoes });
+}"""
+
 _VIEWER_IMG_JS = r"""(arg) => {
   const src = arg.src, minW = arg.minW;
   let best = null;
@@ -466,6 +580,15 @@ _REFUSAL_PATTERNS = (
     "não consigo gerar", "nao consigo gerar", "não posso criar imagens",
     "i can't generate", "i cannot generate", "unable to generate",
     "couldn't generate", "could not generate",
+    # vídeo: falhas e indisponibilidade que o Muse devolve como texto
+    "não foi possível gerar o vídeo", "nao foi possivel gerar o video",
+    "erro ao gerar o vídeo", "erro ao gerar o video",
+    "falha ao gerar o vídeo", "falha ao gerar o video",
+    "vídeo não foi gerado", "video nao foi gerado",
+    "video generation failed", "failed to generate video",
+    "could not generate video", "couldn't generate video",
+    "video generation is not available", "video generation isn't available",
+    "video generation is unavailable", "video service is temporarily unavailable",
 )
 
 
@@ -1235,6 +1358,154 @@ class PlaywrightClient:
         except Exception:  # noqa: BLE001
             pass
 
+    def _open_video(self, page, att: dict[str, Any]) -> str:
+        try:
+            return str(page.evaluate(_OPEN_VIDEO_JS, {
+                "tid": att.get("tid") or "",
+                "src": att.get("src") or "",
+            }))
+        except Exception as exc:  # noqa: BLE001
+            return "erro:" + str(exc)
+
+    def _viewer_media(self, page, timeout: float = 15.0) -> dict[str, Any]:
+        """Depois de abrir o player, procura <video>, <source> ou link de download."""
+        deadline = time.time() + timeout
+        data: dict[str, Any] = {}
+        while time.time() < deadline:
+            try:
+                raw = page.evaluate(_VIEWER_MEDIA_JS)
+                data = json.loads(raw) if raw else {}
+            except Exception:  # noqa: BLE001
+                data = {}
+            videos = [v for v in data.get("videos", [])
+                      if v.get("src") or v.get("sources")]
+            if videos or data.get("links") or data.get("botoes"):
+                break
+            time.sleep(0.5)
+        return data
+
+    def _debug_dump(self, page, expect: str, prompt: str,
+                    extra: dict[str, Any]) -> Path | None:
+        """Salva o estado da página quando a mídia não é encontrada.
+
+        Fica em data/debug/ (fora do Git). O HTML pode conter o texto da conversa.
+        """
+        from datetime import datetime
+
+        pasta = DATA / "debug" / (
+            f"{expect}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        )
+        try:
+            pasta.mkdir(parents=True, exist_ok=True)
+            diag: dict[str, Any] = {
+                "quando": datetime.now().isoformat(timespec="seconds"),
+                "expect": expect,
+                "prompt": prompt[:1000],
+                **extra,
+            }
+            try:
+                diag["attachments"] = self._attachments(page)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                diag["poll"] = self._poll(page)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                raw = page.evaluate(_DIAG_JS)
+                diag["dom"] = json.loads(raw) if raw else {}
+            except Exception:  # noqa: BLE001
+                pass
+            (pasta / "diagnostico.json").write_text(
+                json.dumps(diag, ensure_ascii=False, indent=2), encoding="utf-8",
+            )
+            try:
+                html = page.content()
+                (pasta / "pagina.html").write_text(html[:5_000_000], encoding="utf-8")
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                page.screenshot(path=str(pasta / "tela.png"), full_page=False)
+            except Exception:  # noqa: BLE001
+                pass
+            print(f"[muse-{expect}] diagnóstico salvo em {pasta}", flush=True)
+            # Mantém só os 20 diagnósticos mais recentes.
+            try:
+                import shutil
+                pastas = sorted(p for p in (DATA / "debug").iterdir() if p.is_dir())
+                for antiga in pastas[:-20]:
+                    shutil.rmtree(antiga, ignore_errors=True)
+            except Exception:  # noqa: BLE001
+                pass
+            return pasta
+        except Exception as exc:  # noqa: BLE001
+            print(f"[muse-{expect}] falha ao salvar diagnóstico: {exc}", flush=True)
+            return None
+
+    def _extract_http(self, src: str) -> tuple[bytes, str]:
+        """Baixa direto pelo servidor, sem CORS, usando os cookies da conta."""
+        import requests
+        from urllib.parse import urlparse
+
+        # Nunca manda os cookies do muse.ai para um host arbitrário.
+        host = (urlparse(src).hostname or "").lower()
+        cookies = self._read_cookies()[0] if (
+            host == "muse.ai" or host.endswith(".muse.ai")
+        ) else {}
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                          "AppleWebKit/537.36 (KHTML, like Gecko) "
+                          "Chrome/124.0 Safari/537.36",
+            "Referer": "https://muse.ai/",
+        }
+        with requests.get(src, headers=headers, cookies=cookies,
+                          stream=True, timeout=90) as resp:
+            if resp.status_code not in (200, 206):
+                raise RuntimeError(f"HTTP {resp.status_code}")
+            tipo = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            partes: list[bytes] = []
+            total = 0
+            for parte in resp.iter_content(1 << 20):
+                total += len(parte)
+                if total > 500 * 1024 * 1024:
+                    raise RuntimeError("vídeo maior que 500 MiB")
+                partes.append(parte)
+        return b"".join(partes), tipo
+
+    def _extract_video(self, page, fontes: list[str]) -> tuple[bytes, str, str]:
+        """Tenta cada URL de vídeo e devolve o primeiro arquivo de vídeo válido."""
+        erros: list[str] = []
+        vistos: set[str] = set()
+        for src in fontes:
+            if not src or src in vistos:
+                continue
+            vistos.add(src)
+            data, mime = b"", ""
+            try:
+                data, mime = self._extract(page, src)
+            except Exception as exc:  # noqa: BLE001
+                erro_pagina = str(exc)[:120]
+            else:
+                erro_pagina = ""
+            sniff = _sniff_mime(data)
+            tipo = (mime or "").lower()
+            if tipo.startswith("video/") or sniff.startswith("video/"):
+                return data, mime or sniff, src
+            # fetch na página pode falhar por CORS ou voltar HTML de erro.
+            try:
+                data, mime = self._extract_http(src)
+            except Exception as exc:  # noqa: BLE001
+                erros.append(
+                    f"{src[:80]}: {erro_pagina or str(exc)[:120]}"
+                )
+                continue
+            sniff = _sniff_mime(data)
+            tipo = (mime or "").lower()
+            if tipo.startswith("video/") or sniff.startswith("video/"):
+                return data, mime or sniff, src
+            erros.append(f"{src[:80]}: veio {mime or sniff or 'tipo desconhecido'}")
+        raise RuntimeError("não consegui baixar o vídeo: " + " | ".join(erros[:4]))
+
     def generate(
         self,
         account: dict[str, Any],
@@ -1242,11 +1513,12 @@ class PlaywrightClient:
         expect: str = "image",
         references: list[Any] | None = None,
         timeout: float = 240,
+        on_stage=None,
     ) -> dict[str, Any]:
         sealed = self._sealed_for(account)
         return self._worker.submit(
             self._generate_sync, account, sealed, prompt, expect,
-            list(references or []), float(timeout), timeout=timeout + 120,
+            list(references or []), float(timeout), on_stage, timeout=timeout + 120,
         )
 
     def _generate_sync(
@@ -1257,17 +1529,52 @@ class PlaywrightClient:
         expect: str,
         references: list[Any],
         timeout: float,
+        on_stage=None,
     ) -> dict[str, Any]:
         import hashlib
         import uuid as _uuid
 
+        def etapa(mensagem: str) -> None:
+            if on_stage:
+                try:
+                    on_stage(mensagem)
+                except Exception:  # noqa: BLE001
+                    pass
+
+        etapa("abrindo o muse.ai")
         page = self._ensure_page(account, sealed)
+        midias_rede: list[dict[str, Any]] = []
+
+        def ao_responder(resp) -> None:
+            """Guarda URLs de vídeo que a própria página baixou.
+
+            Serve de rede de segurança quando o player usa blob:/MSE e o <video>
+            não expõe um src baixável pelo DOM.
+            """
+            try:
+                url = resp.url
+                tipo = (resp.headers.get("content-type") or "").lower()
+                if resp.status not in (200, 206):
+                    return
+                if "video/" not in tipo and not re.search(
+                        r"\.(mp4|webm|mov)(\?|$)", url, re.I):
+                    return
+                if any(item["url"] == url for item in midias_rede):
+                    return
+                midias_rede.append({
+                    "url": url, "tipo": tipo, "status": resp.status,
+                    "tamanho": resp.headers.get("content-length"),
+                })
+            except Exception:  # noqa: BLE001
+                pass
+
         page.goto(THREAD_URL, wait_until="domcontentloaded", timeout=60000)
         if not self._wait_ready(page, timeout=45):
             raise RuntimeError("muse.ai não carregou o composer para geração")
 
         files: list[Path] = []
         upload_hashes: set[str] = set()
+        ouvinte = False
         try:
             if references:
                 files, upload_hashes = self._attach_refs(page, references)
@@ -1276,89 +1583,250 @@ class PlaywrightClient:
 
             before = self._attachments(page)
             baseline = {
-                a.get(k) for a in before for k in ("src", "vSrc", "iSrc") if a.get(k)
+                a.get(k) for a in before for k in ("src", "vSrc", "iSrc", "poster") if a.get(k)
             }
+            for antigo in before:
+                for link in antigo.get("links") or []:
+                    if link.get("href"):
+                        baseline.add(link["href"])
             base_agent = int(self._poll(page).get("cnt") or 0)
+            etapa("enviando prompt")
             self._send(page, prompt)
+            try:
+                page.on("response", ao_responder)
+                ouvinte = True
+            except Exception:  # noqa: BLE001
+                pass
+            etapa("aguardando vídeo" if expect == "video" else "aguardando imagem")
 
             deadline = time.time() + timeout
             candidate: dict[str, Any] | None = None
             stable_src, stable_n = "", 0
             last_check = 0.0
+            ultima_rede = 0.0
+            ultimo_player = time.time()
+            previews: list[dict[str, Any]] = []
+            previews_vistos: dict[str, dict[str, Any]] = {}
+            resgatado: tuple[bytes, str, str] | None = None
+            motivo = ""
+            atts: list[dict[str, Any]] = []
+            inicio = time.time()
+            ultimo_log = 0.0
+
+            def video_ext(url: str) -> bool:
+                return bool(re.search(r"\.(mp4|webm|mov)(\?|$)", url or "", re.I))
 
             while time.time() < deadline:
                 time.sleep(0.8)
                 atts = self._attachments(page)
-                matching = []
+                matching: list[dict[str, Any]] = []
+                previews = []
                 for a in atts:
                     src = a.get("src") or ""
                     if not src or src in baseline:
                         continue
+                    links = [l.get("href") for l in (a.get("links") or [])
+                             if l.get("href")]
                     if expect == "video":
-                        ok = (
-                            bool(a.get("hasVideo"))
-                            or bool(a.get("vSrc"))
-                            or src.endswith((".mp4", ".webm", ".mov"))
-                        )
+                        # Só aceita vídeo de verdade: vSrc, extensão de vídeo ou link
+                        # direto. O data-testid "...-presentation-video" aparece antes
+                        # do <video> montar e sozinho seria só a capa.
+                        ok = bool(a.get("vSrc")) or video_ext(src) or any(
+                            video_ext(link) for link in links)
+                        if ok:
+                            matching.append(a)
+                        elif (a.get("hasVideo") or a.get("poster")
+                              or "video" in (a.get("tid") or "").lower()):
+                            previews.append(a)
+                            previews_vistos[src] = a
                     else:
                         ok = (
                             "image" in (a.get("tid") or "").lower()
                             or (
                                 not a.get("hasVideo")
-                                and not src.endswith((".mp4", ".webm", ".mov"))
+                                and not video_ext(src)
                             )
                         )
-                    if ok:
-                        matching.append(a)
+                        if ok:
+                            matching.append(a)
+
                 if matching:
                     att = matching[-1]
                     src = att.get("src") or ""
+                    check_src = src
+                    if expect == "video":
+                        check_src = att.get("vSrc") or (
+                            src if video_ext(src) else "")
+                        if not check_src:
+                            link = next((l.get("href") for l in (att.get("links") or [])
+                                         if video_ext(l.get("href") or "")), "")
+                            check_src = link or ""
                     w, h = int(att.get("w") or 0), int(att.get("h") or 0)
-                    if (w > 0 and h > 0) or (src == stable_src and stable_n >= 2):
-                        candidate = att
-                        break
-                    if src == stable_src:
-                        stable_n += 1
-                    else:
-                        stable_src, stable_n = src, 0
+                    if check_src and check_src not in baseline:
+                        if (w > 0 and h > 0) or (check_src == stable_src and stable_n >= 2):
+                            candidate = att
+                            etapa("vídeo detectado" if expect == "video" else "imagem detectada")
+                            break
+                        if check_src == stable_src:
+                            stable_n += 1
+                        else:
+                            stable_src, stable_n = check_src, 0
 
                 now = time.time()
-                if not candidate and now - last_check > 10:
+                if now - ultimo_log > 15:
+                    ultimo_log = now
+                    total_videos = sum(1 for a in atts if a.get("vSrc"))
+                    print(
+                        f"[muse-{expect}] {int(now - inicio)}s "
+                        f"anexos={len(atts)} videos={total_videos} "
+                        f"previews={len(previews)} urls_video={len(midias_rede)}",
+                        flush=True,
+                    )
+
+                # Rede de segurança 1: a própria página já baixou um vídeo.
+                if (expect == "video" and not candidate
+                        and now - inicio > 10 and now - ultima_rede > 12):
+                    urls = [m["url"] for m in reversed(midias_rede)
+                            if not re.search(r"\.m3u8(\?|$)", m["url"], re.I)]
+                    if urls:
+                        ultima_rede = now
+                        etapa("vídeo detectado na rede")
+                        try:
+                            resgatado = self._extract_video(page, urls[:4])
+                            break
+                        except Exception as exc:  # noqa: BLE001
+                            motivo = str(exc)
+
+                # Rede de segurança 2: abrir o player/capa e ler o <video> ou o link.
+                if (expect == "video" and not candidate and previews
+                        and now - ultimo_player > 45):
+                    ultimo_player = now
+                    etapa("abrindo o player do vídeo")
+                    paginas_antes = set(page.context.pages)
+                    status = self._open_video(page, previews[-1])
+                    if status == "clicked":
+                        alvo = page
+                        novas = [p for p in page.context.pages if p not in paginas_antes]
+                        if novas:
+                            alvo = novas[-1]
+                        try:
+                            dados = self._viewer_media(alvo, 10)
+                            fontes: list[str] = []
+                            for video in dados.get("videos", []):
+                                fontes.append(video.get("src") or "")
+                                fontes.extend(video.get("sources") or [])
+                            fontes.extend(
+                                link.get("href") or "" for link in dados.get("links", [])
+                            )
+                            fontes = [f for f in fontes if f and not f.startswith("data:")]
+                            if fontes:
+                                resgatado = self._extract_video(alvo, fontes[:6])
+                                break
+                        except Exception as exc:  # noqa: BLE001
+                            motivo = str(exc)
+                        finally:
+                            if alvo is not page:
+                                try:
+                                    alvo.close()
+                                except Exception:  # noqa: BLE001
+                                    pass
+                            else:
+                                self._close_viewer(page)
+
+                if now - last_check > 10:
                     last_check = now
                     data = self._poll(page)
-                    text = (data.get("txt") or "").strip().lower()
+                    texto = (data.get("txt") or "").strip()
+                    text = texto.lower()
                     if int(data.get("cnt") or 0) > base_agent and text:
                         if any(p in text for p in _REFUSAL_PATTERNS):
                             raise RuntimeError(
                                 "o muse.ai recusou gerar: " + text[-300:]
                             )
+                        # Rede de segurança 3: o agente pode responder com o link
+                        # direto do vídeo em vez de anexar o player.
+                        if expect == "video":
+                            links_texto = [
+                                u.rstrip(".,;)]}") for u in re.findall(
+                                    r"https?://[^\s<>\"')]+", texto)
+                                if video_ext(u.rstrip(".,;)]}"))
+                            ]
+                            if links_texto:
+                                etapa("vídeo detectado na resposta")
+                                try:
+                                    resgatado = self._extract_video(page, links_texto[:3])
+                                    break
+                                except Exception as exc:  # noqa: BLE001
+                                    motivo = str(exc)
 
-            if not candidate:
-                raise RuntimeError("tempo esgotado sem novo resultado de mídia")
+            if not candidate and not resgatado:
+                pasta = self._debug_dump(page, expect, prompt, {
+                    "fase": "tempo esgotado",
+                    "timeout_s": timeout,
+                    "motivo_ultima_tentativa": motivo,
+                    "midias_rede": midias_rede,
+                    "previews": list(previews_vistos.values())[-5:],
+                })
+                raise RuntimeError(
+                    "tempo esgotado sem novo resultado de mídia "
+                    f"(anexos={len(atts)}, previews={len(previews_vistos)}, "
+                    f"urls_de_video={len(midias_rede)})"
+                    + (f" | diagnóstico: {pasta}" if pasta else "")
+                )
 
-            selected = (candidate.get("vSrc") if expect == "video" else None) or candidate.get("src") or ""
-            out_w, out_h = candidate.get("w"), candidate.get("h")
-
-            if expect == "image":
-                full = self._full_image_src(page, candidate)
-                try:
-                    if full:
-                        try:
-                            data, mime = self._extract(page, full["src"])
-                            selected, out_w, out_h = full["src"], full["w"], full["h"]
-                        except Exception:  # noqa: BLE001
-                            data, mime = self._extract(page, selected)
-                    else:
-                        data, mime = self._extract(page, selected)
-                finally:
-                    self._close_viewer(page)
+            if resgatado:
+                data, mime, selected = resgatado
+                out_w, out_h = 0, 0
             else:
-                data, mime = self._extract(page, selected)
+                selected = (
+                    (candidate.get("vSrc") if expect == "video" else None)
+                    or candidate.get("src") or ""
+                )
+                out_w, out_h = candidate.get("w"), candidate.get("h")
+                etapa("baixando arquivo")
+                try:
+                    if expect == "image":
+                        full = self._full_image_src(page, candidate)
+                        try:
+                            if full:
+                                try:
+                                    data, mime = self._extract(page, full["src"])
+                                    selected, out_w, out_h = full["src"], full["w"], full["h"]
+                                except Exception:  # noqa: BLE001
+                                    data, mime = self._extract(page, selected)
+                            else:
+                                data, mime = self._extract(page, selected)
+                        finally:
+                            self._close_viewer(page)
+                    else:
+                        fontes = [selected] + [
+                            m["url"] for m in reversed(midias_rede)
+                        ]
+                        data, mime, selected = self._extract_video(page, fontes)
+                except Exception as exc:  # noqa: BLE001
+                    if expect == "video":
+                        pasta = self._debug_dump(page, expect, prompt, {
+                            "fase": "erro ao baixar",
+                            "src_escolhido": selected[:300],
+                            "midias_rede": midias_rede,
+                            "erro": str(exc)[:500],
+                        })
+                        raise RuntimeError(
+                            f"erro ao baixar o vídeo: {exc}"
+                            + (f" | diagnóstico: {pasta}" if pasta else "")
+                        ) from exc
+                    raise
+            etapa("arquivo baixado")
 
             if hashlib.sha256(data).hexdigest() in upload_hashes:
                 raise RuntimeError("o resultado retornado é igual ao anexo enviado")
 
-            ext = MIME_EXT.get((mime or "").lower()) or Path(selected.split("?")[0]).suffix or ".bin"
+            ext = (
+                MIME_EXT.get((mime or "").lower())
+                or MIME_EXT.get(_sniff_mime(data))
+                or Path(selected.split("?")[0]).suffix
+                or ".bin"
+            )
             kind = "video" if ext in (".mp4", ".webm", ".mov", ".3gp") else "image"
             if expect == "video" and kind != "video":
                 raise RuntimeError(f"esperava vídeo, recebi {kind} ({ext})")
@@ -1375,11 +1843,16 @@ class PlaywrightClient:
                 "kind": kind,
                 "w": out_w,
                 "h": out_h,
-                "attachment": candidate.get("tid"),
+                "attachment": (candidate or {}).get("tid") or ("rede" if resgatado else ""),
                 "cookies": cookies,
                 "cookies_exp": expires,
             }
         finally:
+            if ouvinte:
+                try:
+                    page.remove_listener("response", ao_responder)
+                except Exception:  # noqa: BLE001
+                    pass
             for path in files:
                 try:
                     path.unlink()

@@ -53,7 +53,7 @@ from pix import (
 from threads import ThreadStore
 from vault import CookieVault
 
-VERSION = "0.6.1"
+VERSION = "0.6.2"
 MODE = os.environ.get("MUSE_ROUTER_MODE", "mock").strip().lower()
 KEEPALIVE_INTERVAL = int(os.environ.get("MUSE_ROUTER_KEEPALIVE_SECONDS", "900"))
 # O muse.ai entrega no máximo 60s por geração; acima disso ele pergunta se pode
@@ -1652,11 +1652,13 @@ def _run_media(prompt: str, kind: str, timeout: int, refs: list[Any],
                account_id: str | None,
                allowed: set[str] | None = None,
                wait: float = 300.0,
-               on_start=None) -> dict[str, Any]:
+               on_start=None,
+               on_stage=None) -> dict[str, Any]:
     try:
         return _run_with_failover(
             lambda acc: client.generate(
                 acc, prompt, expect=kind, references=refs, timeout=timeout,
+                on_stage=on_stage,
             ),
             account_id,
             allowed=allowed,
@@ -1875,11 +1877,39 @@ def _create_video_task(prompt: str, refs: list[Any], timeout: int,
             )
             _save_tasks()
 
+    progresso = {
+        "abrindo o muse.ai": 28,
+        "enviando prompt": 35,
+        "aguardando vídeo": 45,
+        "aguardando imagem": 45,
+        "imagem detectada": 65,
+        "vídeo detectado": 65,
+        "vídeo detectado na rede": 70,
+        "vídeo detectado na resposta": 70,
+        "abrindo o player do vídeo": 55,
+        "baixando arquivo": 85,
+        "arquivo baixado": 95,
+    }
+
+    def etapa(mensagem):
+        with TASKS_LOCK:
+            tarefa = TASKS.get(task_id)
+            if not tarefa or tarefa.get("status") == "failed":
+                return
+            tarefa.update(
+                status="processing",
+                progress=max(int(tarefa.get("progress") or 0),
+                             progresso.get(mensagem, 25)),
+                status_detail=mensagem,
+                updated_at=int(time.time()),
+            )
+            _save_tasks()
+
     def worker():
         try:
             res = _run_media(
                 prompt, "video", timeout, refs, account_id, allowed=allowed,
-                wait=MEDIA_QUEUE_WAIT, on_start=iniciou,
+                wait=MEDIA_QUEUE_WAIT, on_start=iniciou, on_stage=etapa,
             )
             url = _media_url(res["filename"])
             with TASKS_LOCK:

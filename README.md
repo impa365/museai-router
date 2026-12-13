@@ -280,6 +280,17 @@ curl -L http://127.0.0.1:8787/v1/videos/task_.../content -o video.mp4
 
 > O mesmo Chromium atende chat, imagem e vídeo, então as requisições são serializadas. Um vídeo em andamento bloqueia chats até terminar. Se todas as contas estiverem ocupadas além da espera, a API responde `429 muse_accounts_busy` com `Retry-After` — não é falta de conta nem erro de resolução.
 
+#### Como o vídeo é detectado
+
+O router procura o resultado em várias camadas, porque o muse.ai nem sempre entrega um `<video src="...">` simples:
+
+1. `vSrc` do `<video>`, incluindo `<source>` e `data-src`;
+2. link direto `.mp4/.webm/.mov` na resposta ou no anexo;
+3. capa/poster clicável: abre o player e lê o `<video>` ou o link de download;
+4. URL de vídeo capturada da rede da própria página (quando o player usa `blob:`/MSE).
+
+O `status_detail` da tarefa mostra a etapa (`enviando prompt`, `aguardando vídeo`, `vídeo detectado`, `baixando arquivo`). Se o tempo esgotar ou o download falhar, o router grava `data/debug/{video|image}_<data>/` com `diagnostico.json`, `tela.png` e `pagina.html` (contém o texto da conversa; fica só no seu computador). O console também registra a cada 15s: anexos, vídeos, previews e URLs de vídeo encontradas.
+
 ### URL pública
 
 Por padrão as URLs de mídia apontam para `http://127.0.0.1:8787`. Se você expuser o router em outro endereço:
@@ -484,6 +495,13 @@ Com `stream: true`, o router lê o DOM a cada ~120ms e envia os deltas conforme 
 6. Depois da resposta, os cookies rotacionados são lidos do contexto e gravados no cofre.
 
 O endpoint `POST /accounts/{id}/probe` salva screenshot/HTML da página para depuração.
+
+### Testes
+
+```bash
+python tools/test_video_queue.py       # fila, 429/409/401, escopo da key, limite 60s
+python tools/test_media_detection.py   # detector de vídeo em DOM de mentira (Playwright)
+```
 
 ---
 
