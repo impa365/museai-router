@@ -291,6 +291,10 @@ O router procura o resultado em várias camadas, porque o muse.ai nem sempre ent
 
 O `status_detail` da tarefa mostra a etapa (`enviando prompt`, `aguardando vídeo`, `vídeo detectado`, `baixando arquivo`). Se o tempo esgotar ou o download falhar, o router grava `data/debug/{video|image}_<data>/` com `diagnostico.json`, `tela.png` e `pagina.html` (contém o texto da conversa; fica só no seu computador). O console também registra a cada 15s: anexos, vídeos, previews e URLs de vídeo encontradas.
 
+O avatar do painel de status do muse.ai (`hatch-status-panel` / `avatar-layer`), o vídeo de boas-vindas e qualquer mídia antes da última mensagem do usuário são ignorados. O anexo do chat tem prioridade e, no player, o vídeo do diálogo vence o avatar.
+
+Validação real em 2026-12-12: pedidos de 5s e 10s em 16:9 entregues em **1280×720, H.264/AAC**, com o conteúdo pedido (bicicleta vermelha e cachorro na neve).
+
 ### URL pública
 
 Por padrão as URLs de mídia apontam para `http://127.0.0.1:8787`. Se você expuser o router em outro endereço:

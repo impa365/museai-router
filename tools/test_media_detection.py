@@ -47,6 +47,9 @@ HTML = """<!doctype html><html><body><main>
   <a href="https://cdn.example/final.mp4" download>Baixar</a>
   <button aria-label="Download video">Download</button>
 </div>
+<aside class="hatch-status-panel-sliding-surface">
+  <video src="https://cdn.example/avatar.mp4" data-hatch-media-owner="avatar-layer"></video>
+</aside>
 <script>
   document.getElementById('abrir').addEventListener('click', () => {
     document.getElementById('viewer').hidden = false;
@@ -79,8 +82,32 @@ def main() -> None:
     assert diag["videos"] and diag["imagens"] and diag["links"], diag
     assert aberto == "clicked", aberto
     assert any(v["src"].endswith("final.mp4") for v in viewer["videos"]), viewer
+    assert not any("avatar" in v["src"] for v in viewer["videos"]), viewer
     assert any(l["href"].endswith("final.mp4") for l in viewer["links"]), viewer
-    print("ok: detector de vídeo (src, source, poster, capa, blob, link e player)")
+
+    # Escopo: o vídeo de boas-vindas (antes da mensagem do usuário) não pode
+    # ser confundido com o resultado da geração.
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        page = browser.new_page()
+        page.set_content("""
+        <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" id="intro">
+          <video src="https://cdn.example/mascote.mp4"></video>
+        </div>
+        <div class="hatch-chat-groupable-bubble chat-user-bubble" id="user">crie o vídeo</div>
+        <div class="hatch-chat-groupable-bubble hatch-agent-bubble-bg" id="resp">
+          <video src="https://cdn.example/resultado.mp4"></video>
+        </div>
+        <aside class="hatch-status-panel-sliding-surface">
+          <video src="https://cdn.example/avatar.mp4" data-hatch-media-owner="avatar-layer"></video>
+        </aside>""")
+        escopo = json.loads(page.evaluate(muse_client._ATT_JS))
+        browser.close()
+    fontes = [a["vSrc"] for a in escopo]
+    assert not any("mascote" in s for s in fontes), escopo
+    assert not any("avatar" in s for s in fontes), escopo
+    assert any("resultado" in s for s in fontes), escopo
+    print("ok: detector de vídeo (src, source, poster, capa, blob, link, player e escopo)")
 
 
 if __name__ == "__main__":

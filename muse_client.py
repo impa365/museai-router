@@ -363,10 +363,26 @@ _ATT_JS = r"""() => {
   };
   const label = (el) => ((el && (el.getAttribute('aria-label') || el.innerText)) || '')
     .trim().replace(/\s+/g, ' ').slice(0, 120);
+  // Só vale mídia que veio DEPOIS da última mensagem do usuário. Sem isso,
+  // o vídeo de boas-vindas/mascote do muse.ai entra como se fosse o resultado.
+  const bolhas = [...document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]')];
+  let ultimaUsuario = null;
+  bolhas.forEach((b) => {
+    if (/chat-user-bubble/.test(b.className || '')) ultimaUsuario = b;
+  });
+  const depoisDoUsuario = (el) => {
+    if (!ultimaUsuario) return true;
+    return !!(ultimaUsuario.compareDocumentPosition(el)
+      & Node.DOCUMENT_POSITION_FOLLOWING);
+  };
   const collect = (el, tid) => {
     if (!el || seenEl.has(el)) return;
     seenEl.add(el);
-    if (el.closest('form, [class*=chat-user-bubble], [class*="group/msg"]')) return;
+    if (!depoisDoUsuario(el)) return;
+    // Painel de status, avatar e menu não são resultado de geração.
+    if (el.closest('form, [class*=chat-user-bubble], [class*="group/msg"],'
+      + ' [class*="hatch-status-panel"], [class*="hatch-muse-charm"],'
+      + ' [data-hatch-media-owner="avatar-layer"], aside, nav, [role="navigation"]')) return;
     const vids = [...el.querySelectorAll('video')];
     if (el.tagName === 'VIDEO') vids.unshift(el);
     const imgs = [...el.querySelectorAll('img')];
@@ -421,9 +437,11 @@ _ATT_JS = r"""() => {
         || a.closest('div[class*="hatch-agent-bubble-bg"]') || a.parentElement, 'agent-link');
     }
   });
-  document.querySelectorAll('video').forEach((v) => collect(
-    v.closest('[data-testid^="hatch-chat-attachment-presentation-"]') || v.parentElement,
-    'page-video'));
+  document.querySelectorAll('video').forEach((v) => {
+    const box = v.closest('[data-testid^="hatch-chat-attachment-presentation-"],'
+      + ' div[class*="hatch-agent-bubble-bg"], [role="dialog"]');
+    if (box) collect(box, 'page-video');
+  });
   return JSON.stringify(list);
 }"""
 
@@ -534,12 +552,16 @@ _OPEN_VIDEO_JS = r"""(arg) => {
 
 _VIEWER_MEDIA_JS = r"""() => {
   const abs = (u) => { if (!u) return ''; try { return new URL(u, location.href).href; } catch (e) { return String(u); } };
-  const videos = [...document.querySelectorAll('video')].map((v) => ({
-    src: abs(v.currentSrc || v.src || ''),
-    sources: [...v.querySelectorAll('source')].map((s) => abs(s.src)).filter(Boolean),
-    poster: abs(v.poster || ''), w: v.videoWidth || 0, h: v.videoHeight || 0,
-    ready: v.readyState || 0, dialogo: !!v.closest('[role=dialog],[aria-modal=true]'),
-  }));
+  const videos = [...document.querySelectorAll('video')]
+    .filter((v) => !v.closest('[class*="hatch-status-panel"],'
+      + ' [data-hatch-media-owner="avatar-layer"], aside'))
+    .map((v) => ({
+      src: abs(v.currentSrc || v.src || ''),
+      sources: [...v.querySelectorAll('source')].map((s) => abs(s.src)).filter(Boolean),
+      poster: abs(v.poster || ''), w: v.videoWidth || 0, h: v.videoHeight || 0,
+      ready: v.readyState || 0,
+      dialogo: !!v.closest('[role=dialog],[aria-modal=true]'),
+    }));
   const links = [...document.querySelectorAll('a[href]')].map((a) => ({
     href: abs(a.href), download: a.hasAttribute('download'),
     texto: (a.innerText || '').trim().slice(0, 100),
@@ -736,6 +758,17 @@ _POLL_JS = r"""() => {
     users,
     last_user_txt: lastUserBubble ? (lastUserBubble.innerText || '').trim() : '',
   });
+}"""
+
+_SCROLL_BOTTOM_JS = r"""() => {
+  const els = [...document.querySelectorAll('*')].filter((e) => {
+    const s = getComputedStyle(e);
+    return (s.overflowY === 'auto' || s.overflowY === 'scroll')
+      && e.scrollHeight > e.clientHeight + 100;
+  });
+  els.sort((a, b) => b.scrollHeight - a.scrollHeight);
+  if (els[0]) els[0].scrollTop = els[0].scrollHeight;
+  return els.length;
 }"""
 
 _SET_INPUT_JS = r"""(prompt) => {
@@ -1556,6 +1589,13 @@ class PlaywrightClient:
                 tipo = (resp.headers.get("content-type") or "").lower()
                 if resp.status not in (200, 206):
                     return
+                if url.startswith("blob:"):
+                    # blob do avatar/status não serve como resultado; o vídeo real
+                    # do anexo é lido pelo DOM/player.
+                    return
+                if re.search(r"avatar|charm|mascot|/videos/avatars/|hatch\.mp4|"
+                             r"status-panel", url, re.I):
+                    return
                 if "video/" not in tipo and not re.search(
                         r"\.(mp4|webm|mov)(\?|$)", url, re.I):
                     return
@@ -1564,6 +1604,7 @@ class PlaywrightClient:
                 midias_rede.append({
                     "url": url, "tipo": tipo, "status": resp.status,
                     "tamanho": resp.headers.get("content-length"),
+                    "at": time.time(),
                 })
             except Exception:  # noqa: BLE001
                 pass
@@ -1581,6 +1622,11 @@ class PlaywrightClient:
             else:
                 self._clear_attachments(page)
 
+            # Deixa o intro/mascote do muse.ai carregar antes de tirar o baseline.
+            try:
+                page.wait_for_timeout(1500)
+            except Exception:  # noqa: BLE001
+                time.sleep(1.5)
             before = self._attachments(page)
             baseline = {
                 a.get(k) for a in before for k in ("src", "vSrc", "iSrc", "poster") if a.get(k)
@@ -1592,6 +1638,8 @@ class PlaywrightClient:
             base_agent = int(self._poll(page).get("cnt") or 0)
             etapa("enviando prompt")
             self._send(page, prompt)
+            momento_envio = time.time()
+            inicio_agente: float | None = None
             try:
                 page.on("response", ao_responder)
                 ouvinte = True
@@ -1608,6 +1656,7 @@ class PlaywrightClient:
             previews: list[dict[str, Any]] = []
             previews_vistos: dict[str, dict[str, Any]] = {}
             resgatado: tuple[bytes, str, str] | None = None
+            resgatado_dims = (0, 0)
             motivo = ""
             atts: list[dict[str, Any]] = []
             inicio = time.time()
@@ -1618,6 +1667,10 @@ class PlaywrightClient:
 
             while time.time() < deadline:
                 time.sleep(0.8)
+                try:
+                    page.evaluate(_SCROLL_BOTTOM_JS)
+                except Exception:  # noqa: BLE001
+                    pass
                 atts = self._attachments(page)
                 matching: list[dict[str, Any]] = []
                 previews = []
@@ -1651,7 +1704,15 @@ class PlaywrightClient:
                             matching.append(a)
 
                 if matching:
-                    att = matching[-1]
+                    if expect == "video":
+                        # Anexo do chat tem prioridade sobre qualquer <video> solto
+                        # da página (avatar, tutorial, player de fundo).
+                        anexos = [a for a in matching if (
+                            a.get("tid") or ""
+                        ).startswith("hatch-chat-attachment-presentation-")]
+                        att = (anexos or matching)[-1]
+                    else:
+                        att = matching[-1]
                     src = att.get("src") or ""
                     check_src = src
                     if expect == "video":
@@ -1684,10 +1745,15 @@ class PlaywrightClient:
                     )
 
                 # Rede de segurança 1: a própria página já baixou um vídeo.
-                if (expect == "video" and not candidate
+                # Sem um anexo de vídeo no chat, URL de rede é quase sempre
+                # avatar/tutorial; só vale a pena resgatar depois que a prévia
+                # do resultado apareceu.
+                if (expect == "video" and not candidate and previews_vistos
                         and now - inicio > 10 and now - ultima_rede > 12):
+                    corte = inicio_agente or (momento_envio + 10)
                     urls = [m["url"] for m in reversed(midias_rede)
-                            if not re.search(r"\.m3u8(\?|$)", m["url"], re.I)]
+                            if m.get("at", 0) >= corte
+                            and not re.search(r"\.m3u8(\?|$)", m["url"], re.I)]
                     if urls:
                         ultima_rede = now
                         etapa("vídeo detectado na rede")
@@ -1712,7 +1778,17 @@ class PlaywrightClient:
                         try:
                             dados = self._viewer_media(alvo, 10)
                             fontes: list[str] = []
-                            for video in dados.get("videos", []):
+                            # O player do anexo abre em diálogo; o avatar do painel
+                            # de status pode estar na mesma página e não é o resultado.
+                            videos = sorted(
+                                dados.get("videos", []),
+                                key=lambda v: (
+                                    bool(v.get("dialogo")),
+                                    int(v.get("w") or 0) * int(v.get("h") or 0),
+                                ),
+                                reverse=True,
+                            )
+                            for video in videos:
                                 fontes.append(video.get("src") or "")
                                 fontes.extend(video.get("sources") or [])
                             fontes.extend(
@@ -1721,6 +1797,11 @@ class PlaywrightClient:
                             fontes = [f for f in fontes if f and not f.startswith("data:")]
                             if fontes:
                                 resgatado = self._extract_video(alvo, fontes[:6])
+                                if videos:
+                                    resgatado_dims = (
+                                        int(videos[0].get("w") or 0),
+                                        int(videos[0].get("h") or 0),
+                                    )
                                 break
                         except Exception as exc:  # noqa: BLE001
                             motivo = str(exc)
@@ -1736,6 +1817,8 @@ class PlaywrightClient:
                 if now - last_check > 10:
                     last_check = now
                     data = self._poll(page)
+                    if int(data.get("cnt") or 0) > base_agent and inicio_agente is None:
+                        inicio_agente = time.time()
                     texto = (data.get("txt") or "").strip()
                     text = texto.lower()
                     if int(data.get("cnt") or 0) > base_agent and text:
@@ -1776,7 +1859,7 @@ class PlaywrightClient:
 
             if resgatado:
                 data, mime, selected = resgatado
-                out_w, out_h = 0, 0
+                out_w, out_h = resgatado_dims
             else:
                 selected = (
                     (candidate.get("vSrc") if expect == "video" else None)
