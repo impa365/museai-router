@@ -413,6 +413,18 @@ client = OpenAI(
 
 **OpenCode / Cline / Codex:** não precisa configurar nada além da base URL e da key. Eles mandam o histórico completo, então o fallback automático separa cada chat. Se dois chats começarem com o mesmo prompt e system, use um header de sessão se o cliente permitir.
 
+#### Clientes agênticos: texto puro em vez de app no canvas do Muse
+
+O router expõe apenas o texto do chat (não há suporte a `tools`/`tool_calls`). Em clientes agênticos como o OpenCode, um pedido como "crie um app" pode ser interpretado pelo **agente do próprio muse.ai** como uma tarefa para criar o app/artefato no canvas da nuvem dele. O cliente local então recebe só o texto ("já está pronto aqui...") e nenhum arquivo é criado na máquina.
+
+Para o modelo responder em texto puro (código + comandos para rodar localmente), comece a mensagem do usuário com:
+
+```text
+Responda em texto puro, sem criar aplicativos e sem usar o canvas:
+```
+
+Com isso ele devolve o código completo na resposta (ex.: o HTML da calculadora e as instruções para salvar em `C:\Users\...\calculadora.html`) em vez de dizer que criou o app no Muse. Ao usar um prompt de sistema por agente (ex.: `~/.config/opencode/agents/muse.md`), mantenha-o curto e inclua a mesma regra — prompts longos com muitas regras fizeram o muse.ai voltar ao modo criador de apps nos testes. Para edições locais automáticas seria necessário um bridge de tool calling, que o router ainda não oferece.
+
 **Anthropic:** `"metadata": {"user_id": "conversa-123"}` ou o header `X-Muse-Session`.
 
 **Responses API:** mande `previous_response_id` da resposta anterior; o router reabre o mesmo thread.
