@@ -91,16 +91,18 @@ def teste_sessao_invalida():
 
 
 def teste_duracao():
-    """Até 60s passa; acima disso 400 com mensagem clara."""
+    """Muse Video 2: 4–30s. Acima de 30s recusa com 400; abaixo de 4 cresce até 4."""
     assert app._video_duration(app.VideoRequest(duration=5)) == 5
-    assert app._video_duration(app.VideoRequest(duration=60)) == 60
+    assert app._video_duration(app.VideoRequest(duration=30)) == 30
     assert app._video_duration(app.VideoRequest(duration=0)) == 6
-    for d in (61, 90, 120):
+    assert app._video_duration(app.VideoRequest(duration=2)) == 4
+    assert app._video_duration(app.VideoRequest(seconds=12)) == 12
+    for d in (31, 60, 90, 120):
         try:
             app._video_duration(app.VideoRequest(duration=d))
             raise AssertionError(f"{d}s deveria ser recusado")
         except HTTPException as exc:
-            assert exc.status_code == 400 and "60s" in exc.detail
+            assert exc.status_code == 400 and "30s" in exc.detail
 
 
 def teste_escopo_da_key():

@@ -24,6 +24,18 @@ DATA.mkdir(parents=True, exist_ok=True)
 VAULT = DATA / "vault.json"
 KEY_FILE = DATA / ".key"
 
+_EPHEMERAL_AUTH_COOKIES = frozenset({
+    "hatch_native_auth_csrf",
+    "hatch_native_auth_state",
+    "hatch_native_auth_temp",
+    "hatch_native_auth_save_login",
+    "hatch_native_auth_provider_sso",
+    "hatch_native_auth_provider_disclosure",
+    "hatch_native_auth_provider_completion",
+    "oauth_csrf_token",
+    "hatch_post_login_oauth_url",
+})
+
 
 def _load_key() -> bytes:
     env = os.environ.get("MUSE_ROUTER_KEY", "").strip()
@@ -71,18 +83,24 @@ class CookieVault:
 
     @staticmethod
     def _expiry(cookies: list[dict[str, Any]]) -> float | None:
-        # hatch_vml (~2 dias) é a cookie que realmente define a vida da sessão;
-        # hatch_sess dura ~30 dias e hatch_gw ~1 ano. Usar o mínimo de todas
-        # (ps_l, dpr, etc.) subestimaria a validade.
-        by_name = {c.get("name"): c.get("expirationDate") for c in cookies}
-        vml = by_name.get("hatch_vml")
-        if vml:
-            return float(vml)
-        for name in ("hatch_sess", "hatch_native_auth_device", "hatch_gw"):
+        # hatch_vml (~48h, renovado por /api/session) e hatch_sess (~30 dias,
+        # renovado pelo One-Tap) definem a vida real da sessão. O menor dos dois
+        # é o vencimento efetivo; cookies auxiliares (dpr, ps_l...) são ignorados.
+        by_name = {
+            c.get("name"): c.get("expirationDate")
+            for c in cookies if isinstance(c, dict)
+        }
+        vals = []
+        for name in ("hatch_vml", "hatch_sess"):
+            if by_name.get(name):
+                vals.append(float(by_name[name]))
+        if vals:
+            return min(vals)
+        for name in ("hatch_native_auth_device", "hatch_gw"):
             if by_name.get(name):
                 return float(by_name[name])
-        vals = [v for v in by_name.values() if v]
-        return min(float(v) for v in vals) if vals else None
+        aux = [float(v) for v in by_name.values() if v]
+        return min(aux) if aux else None
 
     @staticmethod
     def _label(payload: dict[str, Any]) -> str:
@@ -118,7 +136,10 @@ class CookieVault:
         return None
 
     def save_account(self, payload: dict[str, Any]) -> dict[str, Any]:
-        cookies = payload.get("cookies") or []
+        cookies = [
+            c for c in (payload.get("cookies") or [])
+            if isinstance(c, dict) and c.get("name") not in _EPHEMERAL_AUTH_COOKIES
+        ]
         names = {c.get("name") for c in cookies if isinstance(c, dict)}
         if "hatch_sess" not in names:
             raise ValueError("hatch_sess ausente")
@@ -188,7 +209,9 @@ class CookieVault:
             return
         if ok is not None:
             account["ok"] = ok
-        if note:
+        if ok is True and not note:
+            account["note"] = ""
+        elif note:
             account["note"] = note[:300]
         account["updated_at"] = time.time()
         self._save()
@@ -256,7 +279,7 @@ class CookieVault:
         changed = False
 
         for name, value in (cookie_values or {}).items():
-            if not name or not value:
+            if not name or not value or name in _EPHEMERAL_AUTH_COOKIES:
                 continue
             exp = expires_map.get(name)
             if name in by_name:
@@ -272,10 +295,10 @@ class CookieVault:
                 cookies.append({
                     "name": name,
                     "value": value,
-                    "domain": ".muse.ai",
+                    "domain": "muse.ai" if name.startswith("__Host-") else ".muse.ai",
                     "path": "/",
                     "expirationDate": int(exp) if exp else None,
-                    "httpOnly": name.startswith("hatch_"),
+                    "httpOnly": name.startswith("hatch_") or name.startswith("__Host-"),
                     "secure": True,
                     "sameSite": "lax",
                 })

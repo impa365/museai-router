@@ -34,6 +34,8 @@ from pydantic import BaseModel, Field
 
 from api_keys import ALLOWED_MODELS, ApiKeyStore
 from muse_client import (
+    MAX_REF_BYTES,
+    MAX_REF_TOTAL,
     MAX_REFS,
     MEDIA_DIR,
     MuseAuthError,
@@ -53,12 +55,14 @@ from pix import (
 from threads import ThreadStore
 from vault import CookieVault
 
-VERSION = "0.6.2"
+VERSION = "0.7.0"
 MODE = os.environ.get("MUSE_ROUTER_MODE", "mock").strip().lower()
 KEEPALIVE_INTERVAL = int(os.environ.get("MUSE_ROUTER_KEEPALIVE_SECONDS", "900"))
-# O muse.ai entrega no máximo 60s por geração; acima disso ele pergunta se pode
-# continuar, e a automação não responde essa pergunta (a tarefa ficaria presa).
-MAX_VIDEO_SECONDS = int(os.environ.get("MUSE_ROUTER_MAX_VIDEO_SECONDS", "60"))
+# Muse Video 2 (dez/2026): clipes de 4–30s com áudio sincronizado. Acima de 30s
+# o próprio muse.ai divide em cenas/pergunta se pode continuar; o router recusa
+# para a automação não ficar presa numa confirmação.
+VIDEO_MIN_SECONDS = 4
+MAX_VIDEO_SECONDS = int(os.environ.get("MUSE_ROUTER_MAX_VIDEO_SECONDS", "30"))
 # Tarefas assíncronas esperam a conta ficar livre em vez de morrer com 409.
 MEDIA_QUEUE_WAIT = float(os.environ.get("MUSE_ROUTER_MEDIA_QUEUE_SECONDS", "3600"))
 
@@ -602,8 +606,12 @@ class ImageRequest(BaseModel):
     aspect_ratio: str | None = None
     response_format: str = "url"
     images: list[Any] | None = None
+    videos: list[Any] | None = None
+    audios: list[Any] | None = None
+    files: list[Any] | None = None
     reference_image: str | None = None
     image: str | None = None
+    extra: str | None = None
     timeout: int | None = None
     account_id: str | None = None
 
@@ -611,13 +619,21 @@ class ImageRequest(BaseModel):
 class VideoRequest(BaseModel):
     prompt: str = ""
     model: str = "muse-video"
-    duration: int = 6
+    duration: int | None = None
+    seconds: int | None = None
+    # edit: modifica o vídeo de referência sem continuar; extend: continua do fim.
+    video_mode: str | None = None
     size: str | None = None
     aspect_ratio: str | None = None
     resolution: str | None = None
     images: list[Any] | None = None
+    videos: list[Any] | None = None
+    audios: list[Any] | None = None
+    files: list[Any] | None = None
     reference_image: str | None = None
+    image_url: str | None = None
     image: str | None = None
+    extra: str | None = None
     timeout: int | None = None
     account_id: str | None = None
 
@@ -663,6 +679,67 @@ def _content_text(content: str | list[dict[str, Any]] | None) -> str:
             if isinstance(x, dict) and x.get("text")
         )
     return ""
+
+
+def _block_image_ref(block: Any) -> str | None:
+    """Extrai URL/data URL de um bloco de imagem (OpenAI/Anthropic/Responses)."""
+    if not isinstance(block, dict):
+        return None
+    kind = str(block.get("type") or "").lower()
+    if kind not in ("image_url", "input_image", "image"):
+        return None
+    if kind == "image":
+        source = block.get("source")
+        if isinstance(source, dict):
+            stype = str(source.get("type") or "").lower()
+            if stype == "base64" and source.get("data"):
+                media = source.get("media_type") or "image/png"
+                return f"data:{media};base64,{source['data']}"
+            if source.get("url"):
+                return str(source["url"]).strip()
+        url = block.get("url")
+        return str(url).strip() if isinstance(url, str) and url.strip() else None
+    value = block.get("image_url") or block.get("url") or block.get("data")
+    if isinstance(value, dict):
+        value = value.get("url")
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _latest_user_image_refs(messages: list[ChatMessage]) -> list[str]:
+    """Imagens da última mensagem do usuário (para anexar no turno novo)."""
+    for message in reversed(messages):
+        if (message.role or "").strip().lower() != "user":
+            continue
+        content = message.content
+        if not isinstance(content, list):
+            return []
+        refs: list[str] = []
+        seen: set[str] = set()
+        for block in content:
+            ref = _block_image_ref(block)
+            if ref and ref not in seen:
+                seen.add(ref)
+                refs.append(ref)
+        return refs[:MAX_REFS]
+    return []
+
+
+def _anthropic_user_image_refs(raw_messages: list[dict[str, Any]]) -> list[str]:
+    for message in reversed(raw_messages or []):
+        if str(message.get("role") or "").strip().lower() != "user":
+            continue
+        content = message.get("content")
+        if not isinstance(content, list):
+            return []
+        refs: list[str] = []
+        seen: set[str] = set()
+        for block in content:
+            ref = _block_image_ref(block)
+            if ref and ref not in seen:
+                seen.add(ref)
+                refs.append(ref)
+        return refs[:MAX_REFS]
+    return []
 
 
 def prompt_from(messages: list[ChatMessage]) -> str:
@@ -898,6 +975,8 @@ def _renew_account(account: dict[str, Any], force: bool = False) -> dict[str, An
     Feito no máximo a cada 10 min por conta; falhas de rede não bloqueiam o chat
     (o navegador ainda pode funcionar com a sessão atual).
     """
+    if MODE != "playwright":
+        return account
     account_id = account["id"]
     now = time.time()
     with _last_renew_lock:
@@ -948,6 +1027,8 @@ def health() -> dict[str, Any]:
         "mode": MODE,
         "accounts": len(accounts),
         "authenticated": bool(API_KEY),
+        "video_max_seconds": MAX_VIDEO_SECONDS,
+        "one_tap_renewal": True,
     }
 
 
@@ -1007,6 +1088,8 @@ def renew_account(account_id: str) -> dict[str, Any]:
     account = vault.get_account(account_id)
     if not account:
         raise HTTPException(status_code=404, detail="account_not_found")
+    if MODE != "playwright":
+        raise HTTPException(status_code=400, detail="renew_requires_playwright_mode")
     try:
         sealed = vault.unseal(account)
         res = renew_session(sealed, wake_vm=True)
@@ -1022,6 +1105,7 @@ def renew_account(account_id: str) -> dict[str, Any]:
         "vm_id": res.get("vm_id"),
         "vm_state": res.get("vm_state"),
         "wake_requested": res.get("wake_requested"),
+        "one_tap_renewed": bool(res.get("one_tap_renewed")),
         "cookies_changed": bool(res.get("changed")),
         "account": vault.public(vault.get_account(account_id) or account),
     }
@@ -1029,6 +1113,8 @@ def renew_account(account_id: str) -> dict[str, Any]:
 
 @app.post("/accounts/renew", dependencies=[Depends(require_admin_or_key)])
 def renew_all_accounts() -> dict[str, Any]:
+    if MODE != "playwright":
+        raise HTTPException(status_code=400, detail="renew_requires_playwright_mode")
     results = []
     for account in vault.list_accounts():
         raw = vault.get_account(account["id"])
@@ -1081,18 +1167,35 @@ def models() -> dict[str, Any]:
                 "object": "model",
                 "created": 0,
                 "owned_by": "muse",
+                "description": "Muse Spark — texto/código (chat, responses, messages)",
             },
             {
                 "id": "muse-image",
                 "object": "model",
                 "created": 0,
                 "owned_by": "muse",
+                "description": "Muse Image — texto→imagem e edição com referências",
+            },
+            {
+                "id": "muse-image-2.0",
+                "object": "model",
+                "created": 0,
+                "owned_by": "muse",
+                "description": "Muse Image 2 — alias oficial de muse-image",
             },
             {
                 "id": "muse-video",
                 "object": "model",
                 "created": 0,
                 "owned_by": "muse",
+                "description": "Muse Video — 4–30s, 6 proporções, áudio sincronizado, edição/continuação",
+            },
+            {
+                "id": "muse-video-2.0",
+                "object": "model",
+                "created": 0,
+                "owned_by": "muse",
+                "description": "Muse Video 2 — alias oficial de muse-video",
             },
         ],
     }
@@ -1109,8 +1212,12 @@ def chat_completions(req: ChatRequest, request: Request, response: Response):
     session = _session_from(request, req, req.messages)
     record = _thread_for(key_id, session, allowed)
     prompt, turns, first_hash, same_thread = _prompt_for_thread(req.messages, record, session)
+    refs = _latest_user_image_refs(req.messages)
     if not prompt.strip():
-        raise HTTPException(status_code=400, detail="empty_prompt")
+        if refs:
+            prompt = "Analise a imagem anexada."
+        else:
+            raise HTTPException(status_code=400, detail="empty_prompt")
     record_account = record["account_id"] if record and same_thread else None
     thread_url = record["thread_url"] if record and same_thread else None
     pin_allowed = {record_account} if record_account else allowed
@@ -1134,7 +1241,7 @@ def chat_completions(req: ChatRequest, request: Request, response: Response):
                     "model": model,
                     "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
                 })
-                for delta in client.stream(account, prompt, thread_url=thread_url):
+                for delta in client.stream(account, prompt, thread_url=thread_url, references=refs):
                     yield _sse({
                         "id": cid, "object": "chat.completion.chunk", "created": created,
                         "model": model,
@@ -1170,7 +1277,7 @@ def chat_completions(req: ChatRequest, request: Request, response: Response):
 
     try:
         result, account = _run_session(
-            lambda a: client.complete(a, prompt, thread_url=thread_url),
+            lambda a: client.complete(a, prompt, thread_url=thread_url, references=refs),
             account_id=record_account,
             allowed=pin_allowed,
         )
@@ -1226,6 +1333,8 @@ def _responses_messages(req: ResponsesRequest) -> list[ChatMessage]:
                 messages.append(ChatMessage(role=item["role"], content=item.get("content")))
             elif item.get("type") == "input_text":
                 messages.append(ChatMessage(role="user", content=item.get("text")))
+            elif item.get("type") in ("input_image", "image_url"):
+                messages.append(ChatMessage(role="user", content=[item]))
             elif item.get("type") == "function_call_output":
                 messages.append(ChatMessage(
                     role="user",
@@ -1311,8 +1420,12 @@ def responses_api(req: ResponsesRequest, request: Request, response: Response):
             }
     record = _thread_for(key_id, session, allowed)
     prompt, turns, first_hash, same_thread = _prompt_for_thread(messages, record, session)
+    refs = _latest_user_image_refs(messages)
     if not prompt.strip():
-        raise HTTPException(status_code=400, detail="input_empty")
+        if refs:
+            prompt = "Analise a imagem anexada."
+        else:
+            raise HTTPException(status_code=400, detail="input_empty")
     record_account = record["account_id"] if record and same_thread else None
     thread_url = record["thread_url"] if record and same_thread else None
     pin_allowed = {record_account} if record_account else allowed
@@ -1345,7 +1458,7 @@ def responses_api(req: ResponsesRequest, request: Request, response: Response):
                      "output_index": 0, "content_index": 0,
                      "part": {"type": "output_text", "text": "", "annotations": []}},
                     ensure_ascii=False) + "\n\n"
-                for delta in client.stream(account, prompt, thread_url=thread_url):
+                for delta in client.stream(account, prompt, thread_url=thread_url, references=refs):
                     text += delta
                     yield "event: response.output_text.delta\ndata: " + json.dumps(
                         {"type": "response.output_text.delta", "item_id": item_id,
@@ -1389,7 +1502,7 @@ def responses_api(req: ResponsesRequest, request: Request, response: Response):
 
     try:
         result, account = _run_session(
-            lambda a: client.complete(a, prompt, thread_url=thread_url),
+            lambda a: client.complete(a, prompt, thread_url=thread_url, references=refs),
             account_id=record_account,
             allowed=pin_allowed,
         )
@@ -1426,8 +1539,12 @@ def anthropic_messages(req: AnthropicRequest, request: Request, response: Respon
     session = _session_from(request, req, messages)
     record = _thread_for(key_id, session, allowed)
     prompt, turns, first_hash, same_thread = _prompt_for_thread(messages, record, session)
+    refs = _anthropic_user_image_refs(req.messages)
     if not prompt.strip():
-        raise HTTPException(status_code=400, detail="messages_empty")
+        if refs:
+            prompt = "Analise a imagem anexada."
+        else:
+            raise HTTPException(status_code=400, detail="messages_empty")
     record_account = record["account_id"] if record and same_thread else None
     thread_url = record["thread_url"] if record and same_thread else None
     pin_allowed = {record_account} if record_account else allowed
@@ -1457,7 +1574,7 @@ def anthropic_messages(req: AnthropicRequest, request: Request, response: Respon
                     "type": "content_block_start", "index": 0,
                     "content_block": {"type": "text", "text": ""},
                 }, ensure_ascii=False) + "\n\n"
-                for delta in client.stream(account, prompt, thread_url=thread_url):
+                for delta in client.stream(account, prompt, thread_url=thread_url, references=refs):
                     text += delta
                     yield "event: content_block_delta\ndata: " + json.dumps({
                         "type": "content_block_delta", "index": 0,
@@ -1498,7 +1615,7 @@ def anthropic_messages(req: AnthropicRequest, request: Request, response: Respon
 
     try:
         result, account = _run_session(
-            lambda a: client.complete(a, prompt, thread_url=thread_url),
+            lambda a: client.complete(a, prompt, thread_url=thread_url, references=refs),
             account_id=record_account,
             allowed=pin_allowed,
         )
@@ -1561,32 +1678,125 @@ def _media_url(name: str) -> str:
     return f"{PUBLIC_BASE}/v1/media/{name}"
 
 
+def _ref_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return value.strip() or None
+    if isinstance(value, dict):
+        candidate = (
+            value.get("image_url") or value.get("video_url") or value.get("audio_url")
+            or value.get("file_url") or value.get("url") or value.get("b64_json")
+            or value.get("data")
+        )
+        if isinstance(candidate, dict):
+            candidate = candidate.get("url")
+        return candidate.strip() if isinstance(candidate, str) and candidate.strip() else None
+    return None
+
+
 def _reference_list(req) -> list[Any]:
+    """Lista referências na ordem images (ou legado) → videos → audios → files."""
     refs: list[Any] = []
-    if req.images is not None:
+    legacy = next(
+        (v for v in (_ref_value(req.reference_image), _ref_value(getattr(req, "image_url", None)),
+                     _ref_value(req.image)) if v),
+        None,
+    )
+    if legacy and getattr(req, "images", None):
+        raise HTTPException(status_code=400, detail="use images OU reference_image, não ambos")
+    if legacy:
+        refs.append(legacy)
+    elif getattr(req, "images", None) is not None:
         if not isinstance(req.images, list):
             raise HTTPException(status_code=400, detail="images deve ser um array")
         refs.extend(req.images)
-    for legacy in (req.reference_image, req.image):
-        if legacy:
-            if refs:
-                raise HTTPException(status_code=400, detail="use images OU reference_image, não ambos")
-            refs.append(legacy)
+    for field in ("videos", "audios", "files"):
+        values = getattr(req, field, None)
+        if values is not None:
+            if not isinstance(values, list):
+                raise HTTPException(status_code=400, detail=f"{field} deve ser um array")
+            refs.extend(values)
+    refs = [_ref_value(v) or v for v in refs]
     if len(refs) > MAX_REFS:
         raise HTTPException(status_code=400, detail=f"no máximo {MAX_REFS} referências")
     return refs
 
 
+def _reference_kind(mime: str) -> str:
+    head = (mime or "").split("/", 1)[0].lower()
+    return head if head in ("image", "video", "audio") else "document"
+
+
+def _prepare_references(refs: list[Any]) -> tuple[list[str], list[str]]:
+    """Valida/baixa referências e devolve data URLs + tipos (image/video/audio/document)."""
+    prepared: list[str] = []
+    kinds: list[str] = []
+    total = 0
+    for index, ref in enumerate(refs, 1):
+        value = _ref_value(ref)
+        if not value:
+            raise HTTPException(status_code=400, detail=f"referência {index} inválida")
+        try:
+            data, mime = normalize_reference(value)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"referência {index}: {exc}") from None
+        if len(data) > MAX_REF_BYTES:
+            raise HTTPException(status_code=400, detail=f"referência {index} maior que 40 MiB")
+        total += len(data)
+        if total > MAX_REF_TOTAL:
+            raise HTTPException(status_code=400, detail="referências somam mais de 100 MiB")
+        mime = (mime or "").split(";", 1)[0].strip().lower() or "application/octet-stream"
+        if mime in ("application/octet-stream", "binary/octet-stream", ""):
+            # normalize_reference já usa sniff quando não há MIME; aqui fica seguro.
+            mime = "image/png" if data.startswith(b"\x89PNG") else mime
+        b64 = base64.b64encode(data).decode("ascii")
+        prepared.append(f"data:{mime};base64,{b64}")
+        kinds.append(_reference_kind(mime))
+    return prepared, kinds
+
+
+_KIND_LABELS = {"image": "imagem", "video": "vídeo", "audio": "áudio", "document": "documento"}
+_KIND_PLURALS = {"image": "imagens", "video": "vídeos", "audio": "áudios", "document": "documentos"}
+_KIND_TAGS = {"image": "Image", "video": "Video", "audio": "Audio"}
+_REFERENCE_TOKEN = re.compile(
+    r"@(?:Image|Imagem|Video|Vídeo|Audio|Áudio)\d+|\[(?:图|imagem|vídeo|video|áudio|audio|documento)\d+\]",
+    re.I,
+)
+
+
+def _describe_kinds(kinds: list[str]) -> str:
+    parts = []
+    for kind in ("image", "video", "audio", "document"):
+        count = kinds.count(kind)
+        if not count:
+            continue
+        label = _KIND_LABELS[kind] if count == 1 else _KIND_PLURALS[kind]
+        parts.append(f"{count} {label}")
+    return ", ".join(parts)
+
+
+def _reference_legend(kinds: list[str]) -> str:
+    counters: dict[str, int] = {}
+    parts = []
+    for index, kind in enumerate(kinds, 1):
+        counters[kind] = counters.get(kind, 0) + 1
+        tag = _KIND_TAGS.get(kind)
+        label = f"@{tag}{counters[kind]}" if tag else f"[{kind}{counters[kind]}]"
+        parts.append(f"{label} é o anexo {index} ({_KIND_LABELS[kind]})")
+    return "legenda dos anexos: " + ", ".join(parts)
+
+
 def _aspect_sentence(value: str | None) -> str:
     v = (value or "").strip().lower()
     if any(k in v for k in ("9:16", "9/16", "portrait", "vertical", "retrato", "720x1280", "1080x1920")):
-        return "Proporção 9:16 vertical (retrato), preenchendo a tela, sem barras pretas."
+        return "Proporção estritamente 9:16 vertical (retrato), preenchendo a tela, sem barras pretas."
     if any(k in v for k in ("16:9", "16/9", "landscape", "horizontal", "paisagem", "1280x720", "1920x1080")):
         return "Proporção 16:9 horizontal (paisagem)."
+    if any(k in v for k in ("21:9", "21/9", "ultrawide", "ultra-wide", "cinema")):
+        return "Proporção 21:9 ultrawide horizontal (cinematográfica)."
     if any(k in v for k in ("1:1", "square", "quadrada", "1024x1024")):
         return "Proporção 1:1 quadrada."
     if any(k in v for k in ("4:3", "4/3")):
-        return "Proporção 4:3."
+        return "Proporção 4:3 horizontal."
     if any(k in v for k in ("3:4", "3/4")):
         return "Proporção 3:4 vertical."
     if value:
@@ -1594,42 +1804,199 @@ def _aspect_sentence(value: str | None) -> str:
     return ""
 
 
-def _build_image_prompt(req: ImageRequest, has_refs: bool) -> str:
-    parts = []
-    if has_refs:
-        parts.append(
-            "Use somente as imagens de referência anexadas nesta mensagem para criar ou editar a imagem."
+# Muse Video 2: 4–30s, 6 proporções (21:9, 16:9, 4:3, 1:1, 3:4, 9:16).
+_VIDEO_RATIOS = {"21:9": 21 / 9, "16:9": 16 / 9, "4:3": 4 / 3, "1:1": 1.0, "3:4": 3 / 4, "9:16": 9 / 16}
+_RATIO_WORDS = {
+    "9:16": ("9:16", "9/16", "portrait", "vertical", "retrato", "竖屏", "720x1280", "1080x1920"),
+    "16:9": ("16:9", "16/9", "landscape", "horizontal", "paisagem", "横屏", "1280x720", "1920x1080"),
+    "21:9": ("21:9", "21/9", "ultrawide", "ultra-wide", "cinema", "超宽"),
+    "1:1": ("1:1", "1/1", "square", "quadrad", "正方形", "1024x1024"),
+    "4:3": ("4:3", "4/3"),
+    "3:4": ("3:4", "3/4"),
+}
+_VIDEO_RATIO_TEXT = {
+    "21:9": ("21:9 ultrawide horizontal (cinematográfico)", "21:9 ultra-wide cinematic landscape video, proporção ~2.33:1, nunca vertical"),
+    "16:9": ("16:9 horizontal (widescreen)", "16:9 widescreen landscape video"),
+    "9:16": ("9:16 vertical para celular (tela cheia)", "9:16 vertical portrait video, 720x1280, sem barras laterais"),
+    "4:3": ("4:3 horizontal", "4:3 landscape video, mais largo que alto, nunca vertical nem 16:9"),
+    "1:1": ("1:1 quadrado", "1:1 square video, largura igual à altura, nunca horizontal nem vertical"),
+    "3:4": ("3:4 vertical", "3:4 portrait video, um pouco mais alto que largo, nunca 16:9 nem 9:16"),
+}
+
+
+def _video_ratio(aspect_ratio: str | None, size: str | None) -> str | None:
+    for text in ((aspect_ratio or "").strip().lower(), (size or "").strip().lower()):
+        if not text:
+            continue
+        for ratio in ("21:9", "16:9", "9:16", "4:3", "3:4", "1:1"):
+            if any(word in text for word in _RATIO_WORDS[ratio]):
+                return ratio
+        match = re.match(r"^(\d+(?:\.\d+)?)\s*[x×*:/]\s*(\d+(?:\.\d+)?)$", text)
+        if match and float(match.group(2)) > 0:
+            value = float(match.group(1)) / float(match.group(2))
+            return min(_VIDEO_RATIOS, key=lambda k: abs(_VIDEO_RATIOS[k] - value))
+    return None
+
+
+def _video_mode_instruction(mode: str | None, kinds: list[str]) -> str:
+    if "video" not in kinds:
+        return ""
+    value = (mode or "").strip().lower()
+    if value in ("edit", "restyle", "editar", "edição", "edicao"):
+        return (
+            "Esta é uma edição de vídeo: edite @Video1 ([vídeo1]) diretamente, "
+            "NÃO continue o vídeo a partir do fim (Edit @Video1, do not continue it); "
+            "siga as instruções abaixo mantendo cena, ação, câmera e ritmo de @Video1"
         )
+    if value in ("extend", "continue", "continuar", "estender", "prorrogar"):
+        return (
+            "Esta é uma continuação de vídeo: continue exatamente do último quadro de "
+            "@Video1 ([vídeo1]) (Continue seamlessly from the end of @Video1), mantendo "
+            "personagens, roupa, cenário, luz e som; não repita o que já aparece em @Video1"
+        )
+    return ""
+
+
+def _videos_first(refs: list[str], kinds: list[str]) -> tuple[list[str], list[str]]:
+    order = sorted(range(len(refs)), key=lambda i: 0 if kinds[i] == "video" else 1)
+    return [refs[i] for i in order], [kinds[i] for i in order]
+
+
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+_ZH_META_STRIP_RE = re.compile(
+    r"【画面文字规则】[^\n]*|台词只用声音说出来|"
+    r"(?:全片)?(?:无|没有|零|禁止|不要|不出现|不含)[^，,。；;！？!?\n]{0,14}"
+    r"(?:台词|对白|旁白|画外音|口播|人声|说话)",
+    re.I,
+)
+_ZH_SPEECH_CUE_RE = re.compile(
+    r"\{[^}\n]{0,80}(?:说|喊|道|问|答|念|讲|唱|叹|画外音|旁白)[：:]?\s*[^}]*[\u4e00-\u9fff][^}]*\}|"
+    r"(?:说|喊|道|问|讲|念|画外音|旁白|口播|台词|对白|配音)[：:]?\s*[“\"「][^”\"」\n]*[\u4e00-\u9fff][^”\"」\n]*[”\"」]|"
+    r"(?:口播|旁白|画外音|配音|念白|解说)(?:[：:\s]|用中文|女声|男声|说|讲|念)|"
+    r"用中文[^。！？!?\n]{0,24}(?:说|讲|念|喊|口播)",
+    re.I,
+)
+
+
+def _needs_chinese_speech_segmentation(user_prompt: str, duration: int) -> bool:
+    if duration <= 20 or not user_prompt or not _CJK_CHAR_RE.search(user_prompt):
+        return False
+    cleaned = _ZH_META_STRIP_RE.sub(" ", user_prompt)
+    return bool(_ZH_SPEECH_CUE_RE.search(cleaned))
+
+
+def _build_image_prompt(req: ImageRequest, kinds: list[str] | None = None) -> str:
+    kinds = list(kinds or [])
+    has_ref = bool(kinds)
+    if has_ref and any(k != "image" for k in kinds):
+        parts = [
+            f"Com base nos materiais de referência que enviei agora ({_describe_kinds(kinds)}; "
+            f"{_reference_legend(kinds)}; use somente estes anexos; a finalidade de cada um "
+            f"está na descrição) gere/edite uma imagem: {req.prompt.strip()}"
+        ]
+    elif has_ref and _REFERENCE_TOKEN.search(req.prompt or ""):
+        parts = [
+            f"Com base nas imagens de referência que enviei agora ({_reference_legend(kinds)}) "
+            f"gere/edite uma imagem: {req.prompt.strip()}"
+        ]
+    elif has_ref:
+        parts = [f"Com base nas imagens de referência que enviei agora, gere/edite uma imagem: {req.prompt.strip()}"]
     else:
-        parts.append(
-            "Crie uma imagem totalmente nova a partir da descrição abaixo. "
-            "Não use imagens do histórico nem peça arquivos ao usuário."
-        )
-    parts.append(req.prompt.strip())
+        parts = [
+            "Crie uma imagem totalmente nova a partir da descrição abaixo "
+            "(não há referência anexada; não procure imagens no histórico nem peça "
+            f"arquivos ao usuário): {req.prompt.strip()}"
+        ]
     aspect = _aspect_sentence(req.aspect_ratio or req.size)
     if aspect:
         parts.append(aspect)
+    if has_ref and "image" in kinds:
+        parts.append(
+            "Imagem limpa: remova textos, marcas d'água, assinaturas e logotipos "
+            "da referência quando não fizerem parte do pedido."
+        )
+    parts.append(
+        "Entrega direta: gere e entregue a imagem final em uma única resposta, "
+        "sem parar para perguntar, pedir confirmação ou oferecer opções."
+    )
+    if req.extra:
+        parts.append(req.extra.strip())
     return "\n".join(p for p in parts if p)
 
 
-def _build_video_prompt(req: VideoRequest, has_refs: bool) -> str:
-    parts = [f"Gere um vídeo de {req.duration or 6} segundos."]
-    if has_refs:
-        parts.append(
-            "Use somente a(s) imagem(ns) de referência anexada(s) nesta mensagem; "
-            "se houver mais de uma, a primeira é o quadro inicial."
+def _build_video_prompt(req: VideoRequest, kinds: list[str] | None = None) -> str:
+    kinds = list(kinds or [])
+    has_ref = bool(kinds)
+    duration = int(req.duration or 6)
+    ratio = _video_ratio(req.aspect_ratio, req.size)
+    user_prompt = (req.prompt or "").strip()
+
+    if any(k != "image" for k in kinds):
+        reference_instruction = (
+            f"Com base nos materiais de referência que enviei agora ({_describe_kinds(kinds)}; "
+            f"{_reference_legend(kinds)}; use somente estes anexos, nunca materiais do histórico; "
+            "a finalidade de cada um está na descrição)"
+        )
+    elif has_ref and _REFERENCE_TOKEN.search(user_prompt):
+        reference_instruction = (
+            f"Com base nas imagens de referência que enviei agora ({_reference_legend(kinds)}; "
+            "use cada imagem conforme a descrição, sem forçar a primeira como quadro 0; "
+            "só use a primeira como referência inicial se nada for especificado; "
+            "não use imagens do histórico)"
+        )
+    elif len(kinds) > 1:
+        reference_instruction = (
+            f"Com base nas {len(kinds)} imagens de referência que enviei agora (use a primeira "
+            "como quadro inicial principal e as demais como referência de sujeito, cenário e estilo; "
+            "não use imagens do histórico nem outras imagens)"
+        )
+    elif has_ref:
+        reference_instruction = (
+            "Use a imagem de referência que enviei agora como primeiro quadro "
+            "(use somente esta imagem recém-anexada; nunca imagens do histórico)"
         )
     else:
-        parts.append(
-            "Crie um vídeo totalmente novo a partir da descrição abaixo. "
-            "Não use imagens do histórico nem peça arquivos ao usuário."
+        reference_instruction = (
+            "Crie um vídeo totalmente novo (não há referência anexada; não use imagens "
+            "do histórico nem peça arquivos ao usuário)"
         )
-    parts.append(req.prompt.strip())
-    aspect = _aspect_sentence(req.aspect_ratio or req.size)
-    if aspect:
-        parts.append(aspect)
+
+    mode_note = _video_mode_instruction(req.video_mode, kinds)
+    if mode_note:
+        reference_instruction = f"{reference_instruction}; {mode_note}"
+
+    if ratio and ratio in _VIDEO_RATIO_TEXT:
+        desc, en = _VIDEO_RATIO_TEXT[ratio]
+        header = (
+            f"{reference_instruction}: gere um vídeo {desc} "
+            f"({en}; duração exatamente {duration} segundos): {user_prompt}"
+        )
+    else:
+        header = (
+            f"{reference_instruction}: gere um vídeo de duração exatamente "
+            f"{duration} segundos: {user_prompt}"
+        )
+    parts = [header]
+    if _needs_chinese_speech_segmentation(user_prompt, duration):
+        first = duration // 2
+        second = duration - first
+        parts.append(
+            f"Regra obrigatória para fala em chinês em vídeo longo: o vídeo tem {duration}s e "
+            "tem falas/off em chinês; acima de 18–20s de uma vez o Muse Video 2 embaralha a "
+            f"pronúncia. Divida internamente em 2–3 segmentos de 10–15s (soma {duration}s, "
+            f"ex.: {first}s+{second}s) no sandbox, gere cada trecho com sua fala e junte com "
+            "ffmpeg em um único vídeo final de mesma resolução e áudio; entregue só o vídeo final."
+        )
+    parts.append(
+        "Canal: use o canal interno (built-in) do Muse e entregue o vídeo diretamente; "
+        "não pergunte se pode usar o canal interno nem fique aguardando confirmação. "
+        "Execução direta: gere e entregue o vídeo completo sem parar para perguntar, "
+        "pedir confirmação, revisar roteiro ou oferecer opções."
+    )
     if req.resolution:
-        parts.append(f"Qualidade: {req.resolution}.")
+        parts.append(f"Qualidade/resolução: {req.resolution}.")
+    if req.extra:
+        parts.append(req.extra.strip())
     return "\n".join(p for p in parts if p)
 
 
@@ -1682,11 +2049,12 @@ def images_generations(req: ImageRequest, request: Request):
     allowed = _allowed_accounts(scope)
     _check_scope_accounts(allowed)
     refs = _reference_list(req)
-    prompt = _build_image_prompt(req, bool(refs))
+    prepared, kinds = _prepare_references(refs) if refs else ([], [])
+    prompt = _build_image_prompt(req, kinds)
     timeout = int(req.timeout or 240)
     data = []
     for _ in range(max(1, min(req.n, 4))):
-        res = _run_media(prompt, "image", timeout, refs, req.account_id, allowed=allowed)
+        res = _run_media(prompt, "image", timeout, prepared, req.account_id, allowed=allowed)
         data.append(_image_response(req, res)["data"][0])
     return {"created": int(time.time()), "data": data}
 
@@ -1748,8 +2116,9 @@ def create_image_task(req: ImageRequest, request: Request):
     _check_scope_accounts(allowed)
     key_id = None if scope.get("master") else scope.get("id")
     refs = _reference_list(req)
-    prompt = _build_image_prompt(req, bool(refs))
-    task = _create_image_task(req, prompt, refs, allowed=allowed, key_id=key_id)
+    prepared, kinds = _prepare_references(refs) if refs else ([], [])
+    prompt = _build_image_prompt(req, kinds)
+    task = _create_image_task(req, prompt, prepared, allowed=allowed, key_id=key_id)
     return {k: task[k] for k in ("id", "task_id", "object", "status", "progress", "created_at")}
 
 
@@ -1833,9 +2202,10 @@ async def images_edits(request: Request):
         prompt=prompt, model=model, size=size, aspect_ratio=aspect_ratio,
         response_format=response_format, timeout=timeout, account_id=account_id,
     )
+    prepared, kinds = _prepare_references(refs)
     res = await asyncio.to_thread(
-        _run_media, _build_image_prompt(req, True), "image",
-        int(timeout or 240), refs, account_id, allowed,
+        _run_media, _build_image_prompt(req, kinds), "image",
+        int(timeout or 240), prepared, account_id, allowed,
     )
     return _image_response(req, res)
 
@@ -1935,18 +2305,31 @@ def _create_video_task(prompt: str, refs: list[Any], timeout: int,
 
 
 def _video_duration(req: VideoRequest) -> int:
-    duration = int(req.duration or 6)
-    if duration < 1:
+    raw_value = req.duration if req.duration is not None else req.seconds
+    try:
+        duration = int(raw_value) if raw_value else 6
+    except (TypeError, ValueError):
+        duration = 6
+    if duration <= 0:
         duration = 6
     if duration > MAX_VIDEO_SECONDS:
         raise HTTPException(
             status_code=400,
             detail=(
-                f"muse_video_max_duration: o muse.ai gera até {MAX_VIDEO_SECONDS}s "
-                "por vídeo; reduza a duração ou divida em partes"
+                f"muse_video_max_duration: o Muse Video 2 gera clipes de até "
+                f"{MAX_VIDEO_SECONDS}s (mínimo {VIDEO_MIN_SECONDS}s); reduza a duração "
+                "ou divida em partes"
             ),
         )
-    return duration
+    return max(VIDEO_MIN_SECONDS, duration)
+
+
+def _default_video_timeout(duration: int) -> int:
+    if duration <= 12:
+        return 420
+    if duration <= 20:
+        return 600
+    return 840
 
 
 @app.post("/v1/videos", dependencies=[Depends(require_key)])
@@ -1960,10 +2343,14 @@ def create_video(req: VideoRequest, request: Request):
     _check_scope_accounts(allowed)
     key_id = None if scope.get("master") else scope.get("id")
     refs = _reference_list(req)
+    prepared, kinds = _prepare_references(refs) if refs else ([], [])
+    if (req.video_mode or "").strip().lower() in ("edit", "restyle", "editar", "edição", "edicao"):
+        prepared, kinds = _videos_first(prepared, kinds)
     req.duration = _video_duration(req)
-    prompt = _build_video_prompt(req, bool(refs))
+    prompt = _build_video_prompt(req, kinds)
+    timeout = int(req.timeout or _default_video_timeout(req.duration))
     task = _create_video_task(
-        prompt, refs, int(req.timeout or 600), req.account_id,
+        prompt, prepared, timeout, req.account_id,
         allowed=allowed, key_id=key_id,
     )
     return {k: task[k] for k in (
@@ -2346,6 +2733,9 @@ async def _keepalive_loop() -> None:
                     if raw:
                         try:
                             await asyncio.to_thread(_renew_account, raw, True)
+                            vault.mark(account["id"], True, "")
+                        except MuseAuthError as exc:
+                            vault.mark(account["id"], False, str(exc)[:300])
                         except Exception:  # noqa: BLE001
                             pass
         except Exception:  # noqa: BLE001

@@ -2,7 +2,7 @@
 
 Extensão Chrome/Edge (MV3) que lê a sessão do **muse.ai** via `chrome.cookies` e envia para o seu **Muse Router**.
 
-> **Por que extensão?** As cookies de sessão do muse.ai (`hatch_sess`, `hatch_gw`, `hatch_vml`, `hatch_native_auth_device`) são **HttpOnly**. Um site/redirect não consegue lê-las; a API `chrome.cookies` da extensão consegue.
+> **Por que extensão?** As cookies de sessão do muse.ai (`hatch_sess`, `hatch_gw`, `hatch_vml`, `hatch_native_auth_device`, `__Host-hatch_one_tap`) são **HttpOnly**. Um site/redirect não consegue lê-las; a API `chrome.cookies` da extensão consegue.
 
 ---
 
@@ -47,7 +47,7 @@ No Chrome:
 3. Confirme a URL `http://127.0.0.1:8787`.
 4. Clique em **Testar** → deve ficar **online**.
 5. Clique em **Ler cookies**.
-   - Deve listar `hatch_sess`, `hatch_gw`, `hatch_vml`, `hatch_native_auth_device` (os que existirem), com validade.
+   - Deve listar `hatch_sess`, `hatch_gw`, `hatch_vml`, `hatch_native_auth_device`, `__Host-hatch_one_tap` (os que existirem), com validade.
    - Se faltar `hatch_sess`, faça login no muse.ai e leia de novo.
 6. Clique em **Conectar**.
    - O popup deve mostrar **Conectado: Conta de teste (mock)**.
@@ -64,7 +64,7 @@ A extensão chama:
 ### `GET /health`
 
 ```json
-{ "ok": true, "service": "muse-router", "version": "0.6.0" }
+{ "ok": true, "service": "muse-router", "version": "0.7.0" }
 ```
 
 ### `POST /connect/muse/cookie`
@@ -82,7 +82,7 @@ Body:
 {
   "provider": "muse",
   "source": "muse-router-connector",
-  "version": "0.6.0",
+  "version": "0.3.1",
   "captured_at": "2026-12-09T18:00:00.000Z",
   "user_agent": "Mozilla/5.0 ...",
   "cookies": [
@@ -136,7 +136,7 @@ O router deve:
 - Use um router **seu** e, de preferência, em `127.0.0.1`.
 - Em produção, use **HTTPS** e uma **API key** por cliente.
 - Não logue valores de cookies; logue só nomes/validade.
-- O `hatch_vml` vence em ~2 dias; o `hatch_sess` em ~30 dias. Faça keepalive/reauth.
+- O `hatch_vml` vence em ~48h (o router renova via `/api/session`); o `hatch_sess` em ~30 dias e o `__Host-hatch_one_tap` em ~90 dias (o router renova silenciosamente pelo fluxo One-Tap). Se aparecer `401`, reimporte a sessão pela extensão.
 - Use **conta secundária** para testes de automação; automação pode violar os termos do muse.ai.
 
 ---
