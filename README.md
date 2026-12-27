@@ -51,8 +51,10 @@ museai-router/
 | `GET /health`, `GET /accounts` | ✅ pronto |
 | `GET /v1/models` (inclui `muse-image-2.0` / `muse-video-2.0`) | ✅ pronto |
 | `POST /v1/chat/completions` (normal + SSE + imagens no chat) | ✅ funcionando com o muse.ai real |
-| `POST /v1/responses` (Codex) | ✅ texto + imagens |
-| `POST /v1/messages` (Claude/Anthropic) | ✅ texto + imagens |
+| `POST /v1/responses` (Codex) | ✅ texto + imagens + tools |
+| `POST /v1/messages` (Claude/Anthropic) | ✅ texto + imagens + tools |
+| Tool calling (function calling) emulado nos três formatos | ✅ pronto (v0.8.0): `tools`, `tool_choice`, paralelas, `tool_calls`/`tool_use`, `role: tool`/`function_call_output`/`tool_result` |
+| `response_format` (`json_object` e `json_schema`) com validação local | ✅ pronto (v0.8.0) |
 | `POST /v1/images/generations` + `/v1/images/edits` | ✅ imagem em 1600px, Muse Image 2, múltiplas referências (até 10) |
 | `POST /v1/images/tasks` (assíncrono) | ✅ fila + polling |
 | `POST /v1/videos` + polling + `/content` | ✅ Muse Video 2: 4–30s, 6 proporções, áudio, edição/continuação |
@@ -66,7 +68,7 @@ museai-router/
 | Leitura de quota do muse.ai | ✅ `/accounts/{id}/quota` |
 | Cliente Playwright (página quente por conta) | ✅ funcionando (adaptado ao muse.ai de dez/2026) |
 
-No modo `mock`, a API responde `"[mock:...] Recebi: ..."` para você testar o fluxo inteiro sem o muse.ai (chat, streaming, responses, messages, imagens, edições, tarefas e vídeos).
+No modo `mock`, a API responde `"[mock:...] Recebi: ..."` para você testar o fluxo inteiro sem o muse.ai (chat, streaming, responses, messages, tool calling, JSON estruturado, imagens, edições, tarefas e vídeos).
 
 > Parte da lógica foi adaptada do projeto MIT **muse2api** (https://github.com/czg86389-hub/muse2api): renovação via `/api/session`, envio pelo botão real do composer, captura por `hatch-agent-bubble-bg`, polling com Stop, anexos e abertura do viewer para pegar a imagem original.
 
@@ -231,7 +233,108 @@ Aceita `x-api-key` ou `Authorization: Bearer`. Também suporta `stream: true` (`
 
 **Imagens no chat (multimodal):** em `/v1/chat/completions`, `/v1/responses` (`input_image`) e `/v1/messages` (bloco `image`), imagens da última mensagem do usuário (`image_url`/base64) são anexadas de verdade no muse.ai. O texto recebe um fallback "Analise a imagem anexada." quando o turno é só imagem.
 
-**Clientes agênticos:** o router expõe só o texto do chat (não há `tool_calls` nativo). Peça no início da mensagem: `Responda em texto puro, sem criar aplicativos e sem usar o canvas:` — senão o agente do muse.ai pode criar um app no canvas da nuvem em vez de devolver código. Prompts de sistema longos tendem a atrapalhar essa regra; mantenha curto.
+**Clientes agênticos:** o router agora suporta **tool calling emulado** nos três formatos (veja abaixo). Se o seu cliente não enviar `tools` e o pedido for "crie um app", o agente do muse.ai ainda pode tentar criar o app no canvas da nuvem; nesse caso, comece a mensagem com `Responda em texto puro, sem criar aplicativos e sem usar o canvas:`. Com `tools`, as instruções de ferramenta já pedem para não usar o canvas.
+
+### Tool calling (function calling) e saída JSON (`v0.8.0`)
+
+O muse.ai não possui function calling nativo no chat web. O Muse Router **emula** o padrão OpenAI/Anthropic: envia as ferramentas e instruções no prompt, lê a resposta do modelo, valida os argumentos contra o JSON Schema de cada ferramenta e devolve `tool_calls`/`tool_use` no formato padrão. Se a resposta vier em formato inválido, o router faz até **2 reparos** na mesma thread; se ainda falhar, devolve erro `502 emulation_error` (o envelope cru nunca é mostrado ao usuário). Os argumentos e o JSON final são validados localmente com `jsonschema`.
+
+**Formatos aceitos**
+- `/v1/chat/completions`: `tools` no formato OpenAI (`{"type":"function","function":{...}}`), `tool_choice` (`"auto"`, `"none"`, `"required"` ou `{"type":"function","function":{"name":"..."}}`), `parallel_tool_calls`, `response_format` (`json_object`/`json_schema`). Resposta com `finish_reason: "tool_calls"` e `message.tool_calls` (`id`, `type`, `function.name`, `function.arguments` em string JSON). Streaming emite `delta.tool_calls` com `index` estável, `finish_reason: "tool_calls"` e `[DONE]`; `stream_options.include_usage` é aceito.
+- `/v1/responses`: `tools` plano (`{"type":"function","name":...,"parameters":...}`), `tool_choice`, `parallel_tool_calls`, `text.format` (`json_schema`/`json_object`) ou `response_format`. Devolve itens `function_call` (`id`, `call_id`, `name`, `arguments`) e aceita `function_call`, `function_call_output` e `previous_response_id` no histórico. Streaming emite `response.output_item.added/done`, `response.function_call_arguments.delta/done` e `response.completed`.
+- `/v1/messages` (Anthropic): `tools` com `input_schema`, `tool_choice` (`auto`/`any`/`tool`/`none`, com `disable_parallel_tool_use`), blocos `tool_use` em `content` com `stop_reason: "tool_use"` e blocos `tool_result` na mensagem do usuário para continuar. Streaming emite `content_block_start` (`tool_use`), `content_block_delta` (`input_json_delta`) e `message_delta` (`stop_reason: "tool_use"`).
+- Continuação: mande a mensagem `assistant` com `tool_calls`/`tool_use` e em seguida `role: "tool"` (Chat), `function_call_output` (Responses) ou `tool_result` (Anthropic) apontando para o `id`/`call_id`. O router continua a mesma thread no muse.ai e envia apenas o novo resultado de ferramenta.
+- Chamadas paralelas: o modelo pode devolver várias ferramentas na mesma resposta; os índices do streaming são estáveis (`0, 1, 2...`). Com `parallel_tool_calls: false` (ou `disable_parallel_tool_use: true`) é exigida no máximo uma.
+- `response_format`: `{"type":"json_object"}` ou `{"type":"json_schema","json_schema":{"name":"...","schema":{...}}}` (no Responses, `text.format`). O texto final é validado contra o schema; JSON inválido gera reparo e retry até 2 vezes. Quando `tools` e `response_format` coexistem, a chamada de ferramenta tem prioridade; se o modelo responder texto, ele precisa respeitar o JSON.
+
+**Exemplo Chat Completions (curl)**
+```bash
+curl http://127.0.0.1:8787/v1/chat/completions \
+  -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  -d '{
+    "model": "muse-spark",
+    "messages": [{"role":"user","content":"Que horas são em São Paulo? Use a ferramenta certa."}],
+    "tools": [{
+      "type":"function",
+      "function":{
+        "name":"get_time",
+        "description":"Retorna a hora atual em uma cidade",
+        "parameters":{
+          "type":"object",
+          "properties":{"timezone":{"type":"string","description":"Ex.: America/Sao_Paulo"}},
+          "required":["timezone"],
+          "additionalProperties":false
+        }
+      }
+    }],
+    "tool_choice": "auto"
+  }'
+```
+
+A resposta terá `choices[0].finish_reason: "tool_calls"` e `choices[0].message.tool_calls` com `id`, `type: "function"`, `function.name: "get_time"` e `function.arguments` (string JSON). Depois execute a ferramenta localmente e envie o resultado:
+
+```json
+{
+  "model": "muse-spark",
+  "messages": [
+    {"role":"user","content":"Que horas são em São Paulo? Use a ferramenta certa."},
+    {"role":"assistant","content":null,"tool_calls":[{"id":"call_...","type":"function","function":{"name":"get_time","arguments":"{\"timezone\":\"America/Sao_Paulo\"}"}}]},
+    {"role":"tool","tool_call_id":"call_...","name":"get_time","content":"{\"time\":\"14:32\"}"}
+  ],
+  "tools": [ /* as mesmas ferramentas */ ]
+}
+```
+
+**Exemplo com o SDK OpenAI (Python)**
+```python
+from openai import OpenAI
+client = OpenAI(base_url="https://muse-router.exemplo.com/v1", api_key="sk-muse-...")
+
+tools = [{
+    "type": "function",
+    "function": {
+        "name": "get_time",
+        "description": "Retorna a hora atual em uma cidade",
+        "parameters": {
+            "type": "object",
+            "properties": {"timezone": {"type": "string"}},
+            "required": ["timezone"],
+            "additionalProperties": False,
+        },
+    },
+}]
+messages = [{"role": "user", "content": "Que horas são em São Paulo?"}]
+resp = client.chat.completions.create(model="muse-spark", messages=messages, tools=tools)
+msg = resp.choices[0].message
+if msg.tool_calls:
+    messages.append(msg)
+    for call in msg.tool_calls:
+        result = executar_sua_ferramenta(call.function.name, call.function.arguments)
+        messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
+    final = client.chat.completions.create(model="muse-spark", messages=messages, tools=tools)
+    print(final.choices[0].message.content)
+```
+
+**JSON estruturado (curl)**
+```bash
+curl http://127.0.0.1:8787/v1/chat/completions \
+  -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  -d '{
+    "model":"muse-spark",
+    "messages":[{"role":"user","content":"Resuma o clima de hoje em uma frase."}],
+    "response_format":{"type":"json_schema","json_schema":{
+      "name":"resumo","strict":true,
+      "schema":{"type":"object","properties":{"resumo":{"type":"string"}},"required":["resumo"],"additionalProperties":false}
+    }}
+  }'
+```
+
+**Limitações honestas**
+- É **emulação por prompt**, não function calling nativo: a qualidade depende da obediência do modelo do muse.ai; por isso há validação local e até 2 reparos.
+- Ferramentas nativas/desconhecidas (ex.: `web_search` como tool) são ignoradas; só `function` é emulada. Até 128 ferramentas por pedido.
+- No streaming, respostas com `tools` ou `response_format` são **bufferizadas** (precisam ser validadas/reparadas antes de sair); o texto incremental em tempo real continua valendo para conversas sem tools/formato.
+- `response_format` garante JSON válido/schema quando o reparo é bem-sucedido; se o modelo falhar 3 vezes, a requisição retorna erro 502 em vez de entregar JSON inválido.
+- O contador de `usage` continua estimado (o muse.ai não devolve tokens); chamadas de reparo somam no total.
 
 ### Imagens (`/v1/images/generations`)
 
@@ -489,6 +592,7 @@ Com `stream: true`, o router lê o DOM a cada ~120ms e envia os deltas conforme 
 - Cabeçalhos de segurança: CSP, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy` e `Permissions-Policy`.
 - CORS restrito a extensões (`chrome-extension://`, `moz-extension://`) e `localhost`/`127.0.0.1`.
 - `/accounts`, `/admin/*` e ações de manutenção exigem sessão do painel **ou** API key.
+- Tool calling e `response_format` são validados localmente contra os JSON Schemas recebidos; o envelope interno de ferramenta nunca é devolvido como texto ao cliente (erro 502 se o modelo não cumprir após 2 reparos). Limite de 128 ferramentas por pedido e 32 chamadas por resposta.
 - `/v1/*` exige API key quando ela está ativada. Gere/rotacione em **Painel → Segurança** (master) ou **Painel → API keys** (por conta/modelo). A chave bruta só aparece na criação; o disco guarda o hash.
 - Keys comuns têm escopo estrito: se a conta permitida falha, a requisição retorna erro e **não vaza** para outra conta. Elas também não acessam `/admin/*` nem importam cookies.
 - Importar cookies (`/connect/muse/cookie`) exige **master key** ou sessão do painel.
@@ -522,14 +626,16 @@ O endpoint `POST /accounts/{id}/probe` salva screenshot/HTML da página para dep
 ```bash
 python tools/test_video_queue.py       # fila, 429/409/401, escopo da key, duração 4–30s
 python tools/test_v070.py              # prompts Muse Image/Video 2, refs, One-Tap, mock, classificador de mídia
+python tools/test_tools_v080.py        # tool calling: schemas, tool_choice, validação, reparos, JSON Schema, mock
+python tools/test_mock_e2e.py          # E2E mock: tools/JSON nos 3 formatos (stream incluso) + rotas antigas
 python tools/test_media_detection.py   # detector de vídeo/capa/viewer em DOM de mentira (Playwright)
 ```
 
-Testes ponta a ponta no modo mock (servidor local + requests):
-`GET /health`, `/v1/models`, `/connect/muse/cookie`, `/v1/chat/completions` (normal/stream),
-`/v1/responses`, `/v1/messages`, `/v1/images/generations`, `/v1/images/edits`,
-`/v1/images/tasks`, `/v1/videos` (inclui 400 >30s), `/v1/videos/{id}/content`,
-`/admin/login`, `/admin/status`, `/admin/keys` (escopo de modelo).
+`tools/test_mock_e2e.py` sobe um uvicorn local em `MUSE_ROUTER_DATA_DIR` temporário e cobre
+`/health`, conta mock, Chat Completions (tools normal/stream/paralelas/`tool_choice`/role tool/recusa/reparos),
+Responses (`function_call`, `function_call_output`, `previous_response_id`, eventos SSE, `text.format`),
+Anthropic (`tool_use`, `tool_result`, streaming, `tool_choice`), `response_format` (`json_object`/`json_schema`),
+além de imagens/vídeos e rotas antigas. O servidor de teste usa `MUSE_ROUTER_DATA_DIR` para não tocar em `data/`.
 
 ---
 
@@ -563,9 +669,9 @@ Testes ponta a ponta no modo mock (servidor local + requests):
 | GET | `/donate/qr.svg` | não | QR Code em SVG |
 | GET | `/donate/qr.png` | não | QR Code em PNG |
 | GET | `/v1/models` | não | modelos (spark, image, image-2.0, video, video-2.0) |
-| POST | `/v1/chat/completions` | API key* | chat (normal ou SSE real; aceita imagens) |
-| POST | `/v1/responses` | API key* | Codex/Responses API (texto + imagens) |
-| POST | `/v1/messages` | API key* | Anthropic Messages API (texto + imagens) |
+| POST | `/v1/chat/completions` | API key* | chat (normal ou SSE real; imagens; `tools`/`tool_choice`/`response_format`) |
+| POST | `/v1/responses` | API key* | Codex/Responses API (texto + imagens + `tools`/`function_call_output`/`text.format`) |
+| POST | `/v1/messages` | API key* | Anthropic Messages API (texto + imagens + `tool_use`/`tool_result`) |
 | POST | `/v1/images/generations` | API key* | text-to-image |
 | POST | `/v1/images/edits` | API key* | image-to-image (multipart/JSON) |
 | POST | `/v1/images/tasks` | API key* | fila assíncrona de imagem |

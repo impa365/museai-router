@@ -74,7 +74,7 @@ públicas e no comportamento atual do muse.ai. Sem credenciais ou dados internos
 - Verificado na API: `/health` 200 (`version: "0.7.0"`, `mode: "playwright"`,
   `one_tap_renewal: true`, `video_max_seconds: 30`, `accounts: 2`),
   `/v1/models` 200 com os 5 modelos, `/admin` 200 e `/accounts` 401 sem chave.
-- Sessão reimportada pelo dono (2 contas: `Muse 4e3163` e `Muse 5eb00a`).
+- Sessão reimportada pelo Comandante (2 contas: `Muse 4e3163` e `Muse 5eb00a`).
   Testes reais em produção: chat (`muse-spark`) → 200 “teste ok”;
   imagem (`muse-image-2.0`) → 200, **1600×1600 webp**; mídia servida em
   `https://muserouter-api.impa365.com/v1/media/<id>.webp` → 200.
@@ -82,7 +82,24 @@ públicas e no comportamento atual do muse.ai. Sem credenciais ou dados internos
   se o servidor for bloqueado por região). A adaptação de código está coberta
   por testes offline e E2E em modo mock.
 
-## 5. Fontes
+## 5. v0.8.0 — tool calling e saída JSON (local, aguardando deploy)
+
+- Como o muse.ai não tem function calling nativo no chat web, o Muse Router passou
+  a **emular** o protocolo público de tools em `/v1/chat/completions`,
+  `/v1/responses` e `/v1/messages`: instruções de ferramentas no prompt, envelope
+  JSON próprio, validação dos argumentos contra o JSON Schema localmente
+  (`jsonschema`), até 2 reparos na mesma thread, `tool_choice`, chamadas
+  paralelas, streaming com índices estáveis e continuação por `role: tool`,
+  `function_call_output`/`previous_response_id` e `tool_result`.
+- `response_format` (`json_object`/`json_schema`) e `text.format` (Responses)
+  são validados localmente com reparo/retry; JSON ou envelope inválido nunca é
+  devolvido ao cliente (erro 502 `emulation_error` após os reparos).
+- Testes: `tools/test_tools_v080.py` (unitários), `tools/test_mock_e2e.py`
+  (E2E mock dos três formatos, streaming e rotas antigas), além dos testes da
+  0.7.0. O roteiro de validação real pós-deploy está em
+  `deploy/RUNBOOK.md`/`deploy/test_tools_prod.py`.
+
+## 6. Fontes
 
 - GitHub: `impa365/museai-router` (repo, PR/fork), `czg86389-hub/muse2api`
   (commits, issues e PRs de 13–26/12/2026), `bynne2602/muse2api`,
