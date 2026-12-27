@@ -64,7 +64,20 @@ públicas e no comportamento atual do muse.ai. Sem credenciais ou dados internos
   viewer, canal interno, quota/status, imagens 2.0, limite de 8 MiB, One-Tap),
   expor a API sob o mesmo domínio do site e reimportar uma sessão fresca.
 
-## 4. Fontes
+## 4. Status da retomada (27/12/2026)
+
+- v0.7.0 publicada em produção atrás do Traefik em `https://muserouter.impa365.com`
+  (e no preview `muserouter-teste.impa365.com`), mantendo a landing estática no
+  mesmo domínio. Verificado: `/health` 200 (`version: "0.7.0"`, `mode: "playwright"`,
+  `one_tap_renewal: true`, `video_max_seconds: 30`), `/v1/models` 200 com os 5
+  modelos, `/admin` 200, `/` 200 e `/accounts` 401 sem credencial.
+- `accounts: 0`: falta o dono reimportar uma sessão fresca do muse.ai pela extensão
+  v0.3.1 usando `https://muserouter.impa365.com` e a master key. Só depois disso os
+  testes reais de chat/imagem/vídeo (que consomem quota) podem ser feitos.
+- A adaptação de código está coberta por testes offline e E2E em modo mock; a
+  validação real com o muse.ai fica pendente da sessão reimportada.
+
+## 5. Fontes
 
 - GitHub: `impa365/museai-router` (repo, PR/fork), `czg86389-hub/muse2api`
   (commits, issues e PRs de 13–26/12/2026), `bynne2602/muse2api`,
