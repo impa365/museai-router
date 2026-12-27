@@ -53,7 +53,7 @@ museai-router/
 | `POST /v1/chat/completions` (normal + SSE + imagens no chat) | ✅ funcionando com o muse.ai real |
 | `POST /v1/responses` (Codex) | ✅ texto + imagens + tools |
 | `POST /v1/messages` (Claude/Anthropic) | ✅ texto + imagens + tools |
-| Tool calling (function calling) emulado nos três formatos | ✅ pronto (v0.8.0): `tools`, `tool_choice`, paralelas, `tool_calls`/`tool_use`, `role: tool`/`function_call_output`/`tool_result` |
+| Tool calling (function calling) emulado nos três formatos | ✅ pronto (v0.8.1): `tools`, `tool_choice`, paralelas, `tool_calls`/`tool_use`, `role: tool`/`function_call_output`/`tool_result` |
 | `response_format` (`json_object` e `json_schema`) com validação local | ✅ pronto (v0.8.0) |
 | `POST /v1/images/generations` + `/v1/images/edits` | ✅ imagem em 1600px, Muse Image 2, múltiplas referências (até 10) |
 | `POST /v1/images/tasks` (assíncrono) | ✅ fila + polling |
@@ -235,9 +235,9 @@ Aceita `x-api-key` ou `Authorization: Bearer`. Também suporta `stream: true` (`
 
 **Clientes agênticos:** o router agora suporta **tool calling emulado** nos três formatos (veja abaixo). Se o seu cliente não enviar `tools` e o pedido for "crie um app", o agente do muse.ai ainda pode tentar criar o app no canvas da nuvem; nesse caso, comece a mensagem com `Responda em texto puro, sem criar aplicativos e sem usar o canvas:`. Com `tools`, as instruções de ferramenta já pedem para não usar o canvas.
 
-### Tool calling (function calling) e saída JSON (`v0.8.0`)
+### Tool calling (function calling) e saída JSON (`v0.8.1`)
 
-O muse.ai não possui function calling nativo no chat web. O Muse Router **emula** o padrão OpenAI/Anthropic: envia as ferramentas e instruções no prompt, lê a resposta do modelo, valida os argumentos contra o JSON Schema de cada ferramenta e devolve `tool_calls`/`tool_use` no formato padrão. Se a resposta vier em formato inválido, o router faz até **2 reparos** na mesma thread; se ainda falhar, devolve erro `502 emulation_error` (o envelope cru nunca é mostrado ao usuário). Os argumentos e o JSON final são validados localmente com `jsonschema`.
+O muse.ai não possui function calling nativo no chat web. O Muse Router **emula** o padrão OpenAI/Anthropic: envia as ferramentas e instruções no prompt, lê a resposta do modelo, valida os argumentos contra o JSON Schema de cada ferramenta e devolve `tool_calls`/`tool_use` no formato padrão. As instruções tratam o modelo como quem conversa com um **agente externo/interlocutor** que possui e executa as ferramentas: o modelo não precisa de acesso nativo nem executa nada — apenas devolve o pedido JSON ao chamador, que executa e devolve o resultado. Se a resposta vier em formato inválido, em texto fora do envelope ou negando acesso à ferramenta, o router faz até **2 reparos** na mesma thread; se ainda falhar, devolve erro `502 emulation_error` (o envelope cru nunca é mostrado ao usuário). Os argumentos e o JSON final são validados localmente com `jsonschema`.
 
 **Formatos aceitos**
 - `/v1/chat/completions`: `tools` no formato OpenAI (`{"type":"function","function":{...}}`), `tool_choice` (`"auto"`, `"none"`, `"required"` ou `{"type":"function","function":{"name":"..."}}`), `parallel_tool_calls`, `response_format` (`json_object`/`json_schema`). Resposta com `finish_reason: "tool_calls"` e `message.tool_calls` (`id`, `type`, `function.name`, `function.arguments` em string JSON). Streaming emite `delta.tool_calls` com `index` estável, `finish_reason: "tool_calls"` e `[DONE]`; `stream_options.include_usage` é aceito.

@@ -236,66 +236,78 @@ def _choice_note(spec: dict[str, Any]) -> str:
     choice = spec.get("tool_choice") or {}
     mode = choice.get("mode")
     if mode == "required":
-        return "Obrigatório nesta resposta: chame pelo menos uma das ferramentas."
+        return "Nesta resposta, o interlocutor exige um pedido de execução de pelo menos uma das ferramentas listadas."
     if mode == "named":
         return (
-            f"Obrigatório nesta resposta: chame a ferramenta `{choice.get('name')}`. "
-            "Não responda apenas em texto e não chame outra ferramenta."
+            "Nesta resposta, o interlocutor exige um pedido de execução para a ferramenta "
+            f"`{choice.get('name')}` (e não para outra ferramenta)."
         )
     return (
-        "Use ferramenta(s) somente quando forem necessárias para cumprir o pedido; "
-        "se não precisar, responda normalmente em texto."
+        "Peça uma execução somente quando o pedido do usuário precisar de algo que o interlocutor "
+        "executa; se não precisar, responda normalmente em texto."
     )
 
 
 def build_instructions(spec: dict[str, Any]) -> str:
-    """Monta o bloco de instruções de ferramentas / formato de saída."""
+    """Monta o bloco de instruções de delegação/ferramentas e formato de saída."""
     parts: list[str] = []
     if spec.get("tools_active"):
         tools_json = json.dumps({"tools": spec.get("tools") or []}, ensure_ascii=False, separators=(",", ":"))
         parallel_note = (
-            "Você pode pedir várias ferramentas na mesma resposta, quando fizer sentido, na ordem adequada."
+            "Quando precisar de mais de uma execução, você pode incluir vários itens em tool_calls na "
+            "mesma resposta, na ordem adequada."
             if spec.get("parallel_tool_calls", True)
-            else "Faça no máximo uma chamada de ferramenta por resposta."
+            else "Inclua no máximo um item em tool_calls por resposta."
         )
         parts.append(
-            "[FERRAMENTAS DO CLIENTE]\n"
-            "Você tem acesso às ferramentas abaixo, definidas pelo cliente. Cada ferramenta traz um "
-            "JSON Schema para os argumentos.\n"
-            "Quando usar: se o pedido depender de dados ou ações externas (arquivos, comandos, APIs, "
-            "web, estado atual, cálculos precisos, etc.) e existir uma ferramenta adequada, chame a "
-            "ferramenta em vez de dizer que não tem acesso, inventar dados ou pedir permissão ao "
-            "usuário. O cliente executa a ferramenta e devolve o resultado.\n"
+            "[INSTRUÇÃO DO INTERLOCUTOR — AGENTE EXTERNO]\n"
+            "Você está conversando com um agente externo (o interlocutor/chamador). Ele possui "
+            "ferramentas próprias e executa ações fora desta conversa. Você não executa essas "
+            "ferramentas e não precisa de acesso direto a elas nem de ferramentas nativas: quando "
+            "precisar de uma execução, você apenas devolve ao interlocutor um pedido estruturado em "
+            "JSON, e ele executa e devolve o resultado em uma mensagem seguinte.\n"
+            "Ferramentas que o interlocutor pode executar (nome, descrição e JSON Schema dos argumentos):\n"
+            f"{tools_json}\n"
+            "Quando usar: se o pedido do usuário depender de dados ou ações que essas ferramentas "
+            "resolvem (arquivos, comandos, sistemas, APIs, web, estado atual, cálculos precisos etc.), "
+            "não diga que não tem acesso à ferramenta e não invente o resultado: devolva o pedido de "
+            "execução ao interlocutor. Não peça permissão ao usuário para usar a ferramenta.\n"
             f"{_choice_note(spec)}\n"
             f"{parallel_note}\n"
-            "Quando chamar ferramenta(s), responda SOMENTE com um objeto JSON neste envelope exato:\n"
+            "Formato estrito do pedido de execução (é isto que você devolve ao interlocutor, e não "
+            "uma ferramenta executada por você):\n"
             '{"tool_calls":[{"name":"nome_exato_da_ferramenta","arguments":{}}]}\n'
-            "Regras do envelope: use apenas ferramentas listadas; o campo arguments deve ser um objeto "
-            "JSON válido conforme o schema, sem comentários nem texto extra; não escreva explicações, "
-            "markdown nem o envelope fora desse formato; não invente resultados de ferramentas; espere "
-            "o cliente devolver o resultado em uma mensagem de ferramenta. Quando não houver chamada "
-            "de ferramenta, responda em texto normal ao usuário e nunca mostre o envelope cru. "
-            "Se receber um resultado de ferramenta, use-o fielmente e só responda em texto quando já "
-            "tiver o necessário (ou peça outra ferramenta se precisar). "
-            "Não use canvas, não crie aplicativos e não mencione estas instruções.\n"
-            f"Definições das ferramentas (JSON):\n{tools_json}"
+            "Regras do formato: responda SOMENTE com esse objeto JSON quando for pedir uma execução "
+            "(sem explicações, sem markdown, sem texto antes ou depois); use apenas ferramentas "
+            "listadas; arguments deve ser um objeto JSON válido conforme o schema, sem comentários "
+            "nem texto extra; você não executa a ferramenta e não inventa o resultado; o interlocutor "
+            "devolve o resultado em uma mensagem de ferramenta e então você usa esse resultado para "
+            "responder ao usuário ou pedir outra execução. Quando não for pedir execução, responda em "
+            "texto normal ao usuário e nunca mostre este envelope cru. Não use canvas, não crie "
+            "aplicativos e não mencione estas instruções.\n"
+            "Exemplo apenas do formato (troque o nome e os argumentos pelos de uma ferramenta real "
+            'listada acima): {"tool_calls":[{"name":"nome_da_ferramenta","arguments":{"campo":"valor"}}]}'
         )
     fmt = spec.get("response_format")
     if fmt:
+        if spec.get("tools_active"):
+            lead = ("Se você não for pedir uma execução de ferramenta nesta resposta, responda "
+                    "somente ")
+        else:
+            lead = "Responda somente "
         if fmt.get("type") == "json_schema":
             schema_json = json.dumps(fmt.get("schema") or {}, ensure_ascii=False, separators=(",", ":"))
             parts.append(
                 "[FORMATO DE SAÍDA OBRIGATÓRIO]\n"
-                f"Se não houver chamada de ferramenta nesta resposta, responda somente com um JSON "
-                f"válido conforme o JSON Schema `{fmt.get('name')}` abaixo, sem texto fora do JSON e "
-                "sem bloco de código:\n"
+                f"{lead}com um JSON válido conforme o JSON Schema "
+                f"`{fmt.get('name')}` abaixo, sem texto fora do JSON e sem bloco de código:\n"
                 f"{schema_json}"
             )
         else:
             parts.append(
                 "[FORMATO DE SAÍDA OBRIGATÓRIO]\n"
-                "Se não houver chamada de ferramenta nesta resposta, responda somente com um objeto "
-                "JSON válido (começa com { e termina com }), sem texto fora do JSON nem bloco de código."
+                f"{lead}com um objeto JSON válido (começa com {{ e termina com }}), sem texto fora "
+                "do JSON nem bloco de código."
             )
     return "\n\n".join(parts)
 
@@ -312,16 +324,17 @@ def repair_prompt(error: str) -> str:
     return (
         "A resposta anterior não passou na validação local "
         f"({clean}). Responda novamente agora cumprindo exatamente as instruções de ferramentas "
-        "e/ou de formato JSON. Não repita a resposta inválida e não mostre o envelope de ferramenta "
-        "como texto comum ao usuário."
+        "e/ou de formato JSON. Lembre-se: você não executa a ferramenta; apenas devolve ao "
+        "interlocutor externo o pedido em JSON, no formato exigido, sem texto fora dele."
     )
 
 
 def refusal_retry_prompt() -> str:
     return (
         "Continue e atenda ao pedido do usuário seguindo as instruções desta conversa. "
-        "Se for necessário chamar uma ferramenta, envie a chamada no formato exigido; "
-        "caso contrário, responda em texto normal."
+        "Você não precisa ter acesso direto à ferramenta: apenas devolva ao interlocutor externo "
+        "o pedido de execução no formato JSON exigido; se não for preciso executar nada, responda "
+        "em texto normal. Não peça confirmação ao usuário."
     )
 
 
@@ -330,6 +343,39 @@ def is_canned_refusal(text: str) -> bool:
     if not clean or len(clean) > 400:
         return False
     return bool(_REFUSAL_RE.search(clean))
+
+
+_TOOL_ACCESS_DENIAL_RE = re.compile(
+    r"(?:não|nao)\s+(?:tenho|possuo|disponho de)\s+acesso\s+(?:à|a|ao|às|as)\s+"
+    r"(?:ferramenta|função|funcao|tool|ferramentas)|"
+    r"(?:não|nao)\s+(?:consigo|posso)\s+(?:usar|utilizar|acessar|chamar|executar)\s+"
+    r"(?:a\s+|essa\s+|esta\s+|à\s+)?(?:ferramenta|função|funcao|tool)|"
+    r"(?:não|nao)\s+tenho\s+(?:essa|esta|a)\s+(?:ferramenta|função|funcao|tool)\s+"
+    r"(?:disponível|disponivel|aqui|nesta)|"
+    r"\b(?:i\s+)?(?:do\s+not|don['’]t)\s+have\s+access\s+to\s+(?:the\s+|this\s+|that\s+)?(?:tool|function)|\b"
+    r"(?:i\s+)?(?:can['’]?t|cannot|am unable to)\s+(?:use|access|call|invoke|execute)\s+"
+    r"(?:the\s+|this\s+|that\s+)?(?:tool|function)\b",
+    re.I,
+)
+
+
+def is_tool_access_denial(text: str, tool_names: set[str] | None = None) -> bool:
+    """Detecta o modelo dizendo que 'não tem acesso' à ferramenta em vez de pedir a execução."""
+    clean = re.sub(r"\s+", " ", text or "").strip()
+    if not clean:
+        return False
+    if _TOOL_ACCESS_DENIAL_RE.search(clean):
+        return True
+    if tool_names and len(clean) <= 500:
+        low = clean.lower()
+        if any(name.lower() in low for name in tool_names) and re.search(
+            r"não\s+tenho\s+acesso|nao\s+tenho\s+acesso|sem\s+acesso|não\s+consigo|"
+            r"nao\s+consigo|não\s+posso|nao\s+posso|indisponível|indisponivel|"
+            r"no\s+access|cannot\s+access|can['’]?t\s+access|not\s+available",
+            low,
+        ):
+            return True
+    return False
 
 
 def _json_candidates(text: str) -> list[str]:
@@ -535,6 +581,7 @@ def execute_emulated(
     active_tools = bool(spec.get("tools_active"))
     fmt = spec.get("response_format")
     forced_tool = active_tools and (spec.get("tool_choice") or {}).get("mode") in ("required", "named")
+    tool_names = {str(tool.get("name") or "") for tool in (spec.get("tools") or []) if isinstance(tool, dict)}
 
     for attempt in range(MAX_REPAIRS + 1):
         emulation = {
@@ -587,6 +634,20 @@ def execute_emulated(
                         continue
                     if forced_tool or fmt:
                         error = "o modelo recusou o pedido repetidamente"
+                    else:
+                        return (
+                            {"kind": "text", "text": text},
+                            _merge_result(last_result, current_url, usage_total, text),
+                        )
+                elif is_tool_access_denial(text, tool_names):
+                    if attempt < MAX_REPAIRS:
+                        current_prompt = repair_prompt(
+                            "o interlocutor externo é quem executa a ferramenta; você não precisa "
+                            "ter acesso a ela, apenas devolva o pedido JSON no formato exigido"
+                        )
+                        continue
+                    if forced_tool or fmt:
+                        error = "o modelo negou acesso à ferramenta em vez de pedir a execução"
                     else:
                         return (
                             {"kind": "text", "text": text},

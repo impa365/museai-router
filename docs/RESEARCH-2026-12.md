@@ -82,7 +82,7 @@ públicas e no comportamento atual do muse.ai. Sem credenciais ou dados internos
   se o servidor for bloqueado por região). A adaptação de código está coberta
   por testes offline e E2E em modo mock.
 
-## 5. v0.8.0 — tool calling e saída JSON (local, aguardando deploy)
+## 5. v0.8.0/v0.8.1 — tool calling e saída JSON
 
 - Como o muse.ai não tem function calling nativo no chat web, o Muse Router passou
   a **emular** o protocolo público de tools em `/v1/chat/completions`,
@@ -94,6 +94,15 @@ públicas e no comportamento atual do muse.ai. Sem credenciais ou dados internos
 - `response_format` (`json_object`/`json_schema`) e `text.format` (Responses)
   são validados localmente com reparo/retry; JSON ou envelope inválido nunca é
   devolvido ao cliente (erro 502 `emulation_error` após os reparos).
+- **Ajuste da v0.8.1:** a v0.8.0 dizia ao modelo que ele “tinha acesso às
+  ferramentas”, e o modelo real recusou (“não tenho acesso à ferramenta”). A
+  v0.8.1 enquadra o pedido como protocolo de um **interlocutor/agente externo**
+  que executa ferramentas: o modelo não executa nem precisa de acesso nativo,
+  apenas devolve o pedido JSON; há exemplo curto de formato e reparo específico
+  quando o modelo nega acesso. Validação real do modelo (chat puro pela produção):
+  chamada de ferramenta, continuação com resultado, json_schema, `tool_choice`
+  nomeada, resposta em texto sem chamada indevida e a suíte
+  `deploy/test_tools_prod.py` completa passaram com o código v0.8.1.
 - Testes: `tools/test_tools_v080.py` (unitários), `tools/test_mock_e2e.py`
   (E2E mock dos três formatos, streaming e rotas antigas), além dos testes da
   0.7.0. O roteiro de validação real pós-deploy está em

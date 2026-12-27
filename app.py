@@ -64,7 +64,7 @@ from tooling import (
 )
 from vault import CookieVault
 
-VERSION = "0.8.0"
+VERSION = "0.8.1"
 MODE = os.environ.get("MUSE_ROUTER_MODE", "mock").strip().lower()
 KEEPALIVE_INTERVAL = int(os.environ.get("MUSE_ROUTER_KEEPALIVE_SECONDS", "900"))
 # Muse Video 2 (dez/2026): clipes de 4–30s com áudio sincronizado. Acima de 30s
