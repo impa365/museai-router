@@ -19,7 +19,7 @@ from typing import Any
 
 from cryptography.fernet import Fernet, InvalidToken
 
-DATA = Path(__file__).resolve().parent / "data"
+DATA = Path(os.environ.get("MUSE_ROUTER_DATA_DIR") or (Path(__file__).resolve().parent / "data")).resolve()
 DATA.mkdir(parents=True, exist_ok=True)
 VAULT = DATA / "vault.json"
 KEY_FILE = DATA / ".key"

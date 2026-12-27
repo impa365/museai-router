@@ -64,7 +64,7 @@ A extensão chama:
 ### `GET /health`
 
 ```json
-{ "ok": true, "service": "muse-router", "version": "0.7.0" }
+{ "ok": true, "service": "muse-router", "version": "0.8.0" }
 ```
 
 ### `POST /connect/muse/cookie`

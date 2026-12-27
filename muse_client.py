@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import queue
 import re
 import threading
@@ -28,7 +29,7 @@ try:  # Usa o armazenamento de certificados do Windows (proxy corporativo).
 except Exception:  # pragma: no cover - opcional
     pass
 
-DATA = Path(__file__).resolve().parent / "data"
+DATA = Path(os.environ.get("MUSE_ROUTER_DATA_DIR") or (Path(__file__).resolve().parent / "data")).resolve()
 DATA.mkdir(parents=True, exist_ok=True)
 
 SITE = "https://muse.ai"
@@ -1368,11 +1369,24 @@ class MockClient:
     def complete(
         self, account: dict[str, Any], prompt: str,
         thread_url: str | None = None, references: list[Any] | None = None,
+        emulation: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        text = f"[mock:{account.get('label')}] Recebi: {prompt[:400]}"
+        base_text = f"[mock:{account.get('label')}] Recebi: {prompt[:400]}"
         if references:
-            text += f" ({len(references)} referência(s))"
+            base_text += f" ({len(references)} referência(s))"
+        if emulation:
+            from tooling import mock_emulated_reply
+
+            text = mock_emulated_reply(
+                emulation, prompt, account.get("label") or "mock",
+                default_text=base_text,
+            )
+        else:
+            text = base_text
+        if not thread_url:
+            digest = hashlib.sha256((prompt or "mock").encode("utf-8")).hexdigest()[:12]
+            thread_url = f"https://muse.ai/mock/thread/{digest}"
         result = {
             "text": text,
             "model": "muse-spark",
@@ -1383,7 +1397,7 @@ class MockClient:
             },
             "cookies": {},
             "cookies_exp": {},
-            "thread_url": thread_url or "",
+            "thread_url": thread_url,
             "title": "mock",
         }
         self.last_result = result
@@ -1392,9 +1406,13 @@ class MockClient:
     def stream(
         self, account: dict[str, Any], prompt: str,
         thread_url: str | None = None, references: list[Any] | None = None,
+        emulation: dict[str, Any] | None = None,
         **kwargs: Any,
     ):
-        result = self.complete(account, prompt, thread_url=thread_url, references=references)
+        result = self.complete(
+            account, prompt, thread_url=thread_url, references=references,
+            emulation=emulation,
+        )
         yield result["text"]
 
     def generate(
@@ -1668,7 +1686,10 @@ class PlaywrightClient:
     # ---------------- API pública ----------------
     def complete(self, account: dict[str, Any], prompt: str,
                  thread_url: str | None = None,
-                 references: list[Any] | None = None) -> dict[str, Any]:
+                 references: list[Any] | None = None,
+                 emulation: dict[str, Any] | None = None) -> dict[str, Any]:
+        # emulation só é usada pelo MockClient; o prompt já leva as instruções.
+        _ = emulation
         sealed = self._sealed_for(account)
         return self._worker.submit(
             self._complete_sync, account, sealed, prompt, thread_url, references,
@@ -1917,8 +1938,10 @@ class PlaywrightClient:
 
     def stream(self, account: dict[str, Any], prompt: str,
                thread_url: str | None = None,
-               references: list[Any] | None = None):
+               references: list[Any] | None = None,
+               emulation: dict[str, Any] | None = None):
         """Generator que devolve deltas reais conforme o muse.ai escreve."""
+        _ = emulation
         sealed = self._sealed_for(account)
         q: queue.Queue = queue.Queue()
         box = self._worker.start_job(

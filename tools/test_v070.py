@@ -163,7 +163,7 @@ def teste_mock_client():
     acc = {"id": "acc_x", "label": "mock"}
     mock = muse_client.MockClient()
     res = mock.complete(acc, "oi", thread_url=None, references=[])
-    assert "mock" in res["text"] and res["thread_url"] == ""
+    assert "mock" in res["text"] and "/thread/" in res["thread_url"]
     chunks = list(mock.stream(acc, "oi", thread_url=None, references=[]))
     assert chunks and "mock" in chunks[0]
     img = mock.generate(acc, "gato", expect="image")

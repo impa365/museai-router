@@ -53,9 +53,18 @@ from pix import (
     qr_svg,
 )
 from threads import ThreadStore
+from tooling import (
+    EmulationError,
+    ResponseFormatError,
+    ToolSpecError,
+    compose_prompt,
+    execute_emulated,
+    make_tool_spec,
+    spec_is_active,
+)
 from vault import CookieVault
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 MODE = os.environ.get("MUSE_ROUTER_MODE", "mock").strip().lower()
 KEEPALIVE_INTERVAL = int(os.environ.get("MUSE_ROUTER_KEEPALIVE_SECONDS", "900"))
 # Muse Video 2 (dez/2026): clipes de 4–30s com áudio sincronizado. Acima de 30s
@@ -67,7 +76,7 @@ MAX_VIDEO_SECONDS = int(os.environ.get("MUSE_ROUTER_MAX_VIDEO_SECONDS", "30"))
 MEDIA_QUEUE_WAIT = float(os.environ.get("MUSE_ROUTER_MEDIA_QUEUE_SECONDS", "3600"))
 
 BASE_DIR = Path(__file__).resolve().parent
-DATA_DIR = BASE_DIR / "data"
+DATA_DIR = Path(os.environ.get("MUSE_ROUTER_DATA_DIR") or (BASE_DIR / "data")).resolve()
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 
@@ -556,6 +565,10 @@ class CookiePayload(BaseModel):
 class ChatMessage(BaseModel):
     role: str
     content: str | list[dict[str, Any]] | None = None
+    name: str | None = None
+    tool_call_id: str | None = None
+    tool_calls: list[dict[str, Any]] | None = None
+    function_call: dict[str, Any] | None = None
 
 
 class ChatRequest(BaseModel):
@@ -570,6 +583,13 @@ class ChatRequest(BaseModel):
     conversation_id: str | None = None
     thread_id: str | None = None
     metadata: dict[str, Any] | None = None
+    tools: list[Any] | None = None
+    tool_choice: Any = None
+    parallel_tool_calls: bool | None = None
+    response_format: dict[str, Any] | None = None
+    stream_options: dict[str, Any] | None = None
+    functions: list[Any] | None = None
+    function_call: Any = None
 
 
 class ResponsesRequest(BaseModel):
@@ -584,6 +604,11 @@ class ResponsesRequest(BaseModel):
     thread_id: str | None = None
     metadata: dict[str, Any] | None = None
     previous_response_id: str | None = None
+    tools: list[Any] | None = None
+    tool_choice: Any = None
+    parallel_tool_calls: bool | None = None
+    text: dict[str, Any] | None = None
+    response_format: dict[str, Any] | None = None
 
 
 class AnthropicRequest(BaseModel):
@@ -596,6 +621,9 @@ class AnthropicRequest(BaseModel):
     metadata: dict[str, Any] | None = None
     session_id: str | None = None
     conversation_id: str | None = None
+    tools: list[dict[str, Any]] | None = None
+    tool_choice: Any = None
+    response_format: dict[str, Any] | None = None
 
 
 class ImageRequest(BaseModel):
@@ -742,27 +770,74 @@ def _anthropic_user_image_refs(raw_messages: list[dict[str, Any]]) -> list[str]:
     return []
 
 
+def _format_tool_calls_for_prompt(tool_calls: Any) -> str:
+    parts: list[str] = []
+    for item in tool_calls or []:
+        if not isinstance(item, dict):
+            continue
+        fn = item.get("function") if isinstance(item.get("function"), dict) else item
+        name = str(fn.get("name") or item.get("name") or "").strip()
+        args = fn.get("arguments")
+        if args is None:
+            args = item.get("arguments", item.get("parameters", item.get("input", {})))
+        if not isinstance(args, str):
+            try:
+                args = json.dumps(args, ensure_ascii=False)
+            except Exception:  # noqa: BLE001
+                args = str(args)
+        if name:
+            parts.append(f"{name}({args})")
+    return "; ".join(parts)
+
+
+def _has_image_blocks(content: Any) -> bool:
+    if not isinstance(content, list):
+        return False
+    return any(isinstance(block, dict) and _block_image_ref(block) for block in content)
+
+
 def prompt_from(messages: list[ChatMessage]) -> str:
     """Junta o histórico em um prompt (o router é stateless e pode trocar de conta)."""
     system: list[str] = []
-    turns: list[tuple[str, str]] = []
+    conversation: list[str] = []
     for m in messages:
         role = (m.role or "").strip().lower()
         text = _content_text(m.content).strip()
-        if not text:
-            continue
         if role in ("system", "developer"):
-            system.append(text)
-        else:
-            turns.append((role, text))
-    if len(turns) == 1 and not system and turns[0][0] == "user":
-        return turns[0][1]
+            if text:
+                system.append(text)
+            continue
+        if role == "assistant":
+            calls = _format_tool_calls_for_prompt(m.tool_calls)
+            if not calls and isinstance(m.function_call, dict):
+                calls = _format_tool_calls_for_prompt([m.function_call])
+            if calls and text:
+                conversation.append(f"Assistente:\n{text}\n[chamadas de ferramenta: {calls}]")
+            elif calls:
+                conversation.append(f"Assistente pediu ferramenta(s): {calls}")
+            elif text:
+                conversation.append(f"Assistente:\n{text}")
+            continue
+        if role in ("tool", "function"):
+            label_parts = []
+            if m.name:
+                label_parts.append(f"ferramenta {m.name}")
+            if m.tool_call_id:
+                label_parts.append(f"id {m.tool_call_id}")
+            suffix = f" ({', '.join(label_parts)})" if label_parts else ""
+            conversation.append(f"Resultado da ferramenta{suffix}:\n{text or '(vazio)'}")
+            continue
+        if role == "user":
+            if text:
+                conversation.append(f"Usuário:\n{text}")
+            elif _has_image_blocks(m.content):
+                conversation.append("Usuário:\n[imagem anexada]")
+    if len(conversation) == 1 and not system and conversation[0].startswith("Usuário:\n"):
+        return conversation[0][len("Usuário:\n"):]
     parts: list[str] = []
     if system:
         parts.append("Contexto e instruções:\n" + "\n\n".join(system))
-    for role, text in turns:
-        label = "Assistente" if role == "assistant" else "Usuário"
-        parts.append(f"{label}:\n{text}")
+    parts.extend(conversation)
     return "\n\n".join(parts).strip()
 
 
@@ -791,6 +866,46 @@ def _user_turns(messages: list[ChatMessage]) -> list[str]:
         if (m.role or "").strip().lower() == "user"
         and _content_text(m.content).strip()
     ]
+
+
+def _tool_result_turn(message: ChatMessage) -> str:
+    text = _content_text(message.content).strip() or "(vazio)"
+    parts: list[str] = []
+    if message.name:
+        parts.append(f"ferramenta {message.name}")
+    if message.tool_call_id:
+        parts.append(f"id {message.tool_call_id}")
+    suffix = f" ({', '.join(parts)})" if parts else ""
+    return f"[Resultado de ferramenta{suffix}]\n{text}"
+
+
+def _input_turns(messages: list[ChatMessage]) -> list[str]:
+    """Turnos que contam para o delta da thread: mensagens do usuário e resultados de ferramenta."""
+    out: list[str] = []
+    for message in messages:
+        role = (message.role or "").strip().lower()
+        if role == "user":
+            text = _content_text(message.content).strip()
+            if text:
+                out.append(text)
+            elif _has_image_blocks(message.content):
+                out.append("[imagem anexada]")
+        elif role in ("tool", "function"):
+            out.append(_tool_result_turn(message))
+    return out
+
+
+def _last_non_system_role(messages: list[ChatMessage]) -> str:
+    for message in reversed(messages):
+        role = (message.role or "").strip().lower()
+        if role in ("system", "developer"):
+            continue
+        return role
+    return ""
+
+
+def _has_tool_result(messages: list[ChatMessage]) -> bool:
+    return any((m.role or "").strip().lower() in ("tool", "function") for m in messages)
 
 
 def _session_from(request: Request, req: Any, messages: list[ChatMessage]) -> dict[str, Any]:
@@ -854,10 +969,20 @@ def _prompt_for_thread(
     record: dict[str, Any] | None,
     session: dict[str, Any],
 ) -> tuple[str, list[str], str, bool]:
-    """Decide se envia o histórico completo (thread nova) ou só o novo turno."""
+    """Decide se envia o histórico completo (thread nova) ou só o novo turno.
+
+    `turns` inclui mensagens do usuário e resultados de ferramenta (role tool/function),
+    para que o retorno de tool_calls continue a mesma thread e só envie o novo resultado.
+    """
     full_prompt = prompt_from(messages)
-    turns = _user_turns(messages)
-    first_hash = _hash_text(turns[0]) if turns else _hash_text(full_prompt)
+    turns = _input_turns(messages)
+    user_turns = _user_turns(messages)
+    if user_turns:
+        first_hash = _hash_text(user_turns[0])
+    elif record and record.get("first_user_hash"):
+        first_hash = record["first_user_hash"]
+    else:
+        first_hash = _hash_text(full_prompt)
     if not record or not record.get("thread_url"):
         return full_prompt, turns, first_hash, False
 
@@ -1017,6 +1142,92 @@ def _sse(obj: dict[str, Any]) -> str:
     return "data: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
 
 
+def _prepare_emulation(
+    dialect: str,
+    tools: Any,
+    tool_choice: Any,
+    response_format: Any,
+    parallel_tool_calls: bool | None = None,
+    id_prefix: str = "call_",
+) -> dict[str, Any]:
+    try:
+        return make_tool_spec(
+            tools, tool_choice, response_format, dialect,
+            parallel_tool_calls=parallel_tool_calls, id_prefix=id_prefix,
+        )
+    except (ToolSpecError, ResponseFormatError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+
+def _emulated_result(
+    account: dict[str, Any],
+    prompt: str,
+    thread_url: str | None,
+    refs: list[str] | None,
+    spec: dict[str, Any],
+    turn_text: str,
+    has_tool_result: bool,
+) -> dict[str, Any]:
+    def call_model(current_prompt: str, current_thread: str | None,
+                   current_refs: list[Any], emulation: dict[str, Any]) -> dict[str, Any]:
+        return client.complete(
+            account, current_prompt,
+            thread_url=current_thread,
+            references=current_refs,
+            emulation=emulation,
+        )
+
+    outcome, result = execute_emulated(
+        call_model,
+        account=account,
+        prompt=prompt,
+        thread_url=thread_url,
+        references=refs,
+        spec=spec,
+        turn_text=turn_text,
+        has_tool_result=has_tool_result,
+    )
+    wrapped = dict(result)
+    wrapped["_emulation_outcome"] = outcome
+    return wrapped
+
+
+def _usage_for(result: dict[str, Any], prompt: str, output_text: str) -> dict[str, int]:
+    usage = result.get("usage") or {}
+    prompt_tokens = int(usage.get("prompt_tokens") or 0)
+    completion_tokens = int(usage.get("completion_tokens") or 0)
+    if prompt_tokens <= 0:
+        prompt_tokens = max(1, len((prompt or "").split()))
+    if completion_tokens <= 0:
+        completion_tokens = max(1, len((output_text or "").split()))
+    total = int(usage.get("total_tokens") or 0)
+    if total <= 0:
+        total = prompt_tokens + completion_tokens
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total,
+    }
+
+
+def _stream_usage_enabled(req: ChatRequest) -> bool:
+    opts = req.stream_options
+    return bool(isinstance(opts, dict) and opts.get("include_usage"))
+
+
+def _turn_context(messages: list[ChatMessage], prompt: str) -> tuple[str, bool]:
+    turns = _input_turns(messages)
+    turn_text = turns[-1] if turns else prompt
+    has_tool_result = _last_non_system_role(messages) in ("tool", "function")
+    return turn_text, has_tool_result
+
+
+def _responses_response_format(req: ResponsesRequest) -> dict[str, Any] | None:
+    if isinstance(req.text, dict) and req.text.get("format") is not None:
+        return req.text.get("format")
+    return req.response_format
+
+
 @app.get("/health")
 def health() -> dict[str, Any]:
     accounts = vault.list_accounts()
@@ -1167,7 +1378,7 @@ def models() -> dict[str, Any]:
                 "object": "model",
                 "created": 0,
                 "owned_by": "muse",
-                "description": "Muse Spark — texto/código (chat, responses, messages)",
+                "description": "Muse Spark — texto/código (chat, responses, messages; tool calling e JSON emulados)",
             },
             {
                 "id": "muse-image",
@@ -1209,13 +1420,19 @@ def chat_completions(req: ChatRequest, request: Request, response: Response):
     _check_model(scope, "muse-spark")
     allowed = _allowed_accounts(scope)
     key_id = _key_id(scope)
+    spec = _prepare_emulation(
+        "chat", req.tools, req.tool_choice, req.response_format,
+        req.parallel_tool_calls, id_prefix="call_",
+    )
+    emulating = spec_is_active(spec)
     session = _session_from(request, req, req.messages)
     record = _thread_for(key_id, session, allowed)
     prompt, turns, first_hash, same_thread = _prompt_for_thread(req.messages, record, session)
-    refs = _latest_user_image_refs(req.messages)
+    last_role = _last_non_system_role(req.messages)
+    refs = _latest_user_image_refs(req.messages) if last_role == "user" else []
     if not prompt.strip():
-        if refs:
-            prompt = "Analise a imagem anexada."
+        if refs or any((m.role or "").lower() == "user" for m in req.messages):
+            prompt = "Analise a mensagem anexada."
         else:
             raise HTTPException(status_code=400, detail="empty_prompt")
     record_account = record["account_id"] if record and same_thread else None
@@ -1225,6 +1442,9 @@ def chat_completions(req: ChatRequest, request: Request, response: Response):
     model = "muse-spark"
     cid = "chatcmpl-" + uuid.uuid4().hex[:24]
     created = int(time.time())
+    client_prompt = compose_prompt(prompt, spec) if emulating else prompt
+    turn_text, has_tool_result = _turn_context(req.messages, prompt)
+    include_usage = _stream_usage_enabled(req)
 
     if req.stream:
         try:
@@ -1241,7 +1461,90 @@ def chat_completions(req: ChatRequest, request: Request, response: Response):
                     "model": model,
                     "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
                 })
-                for delta in client.stream(account, prompt, thread_url=thread_url, references=refs):
+                if emulating:
+                    result = _emulated_result(
+                        account, client_prompt, thread_url, refs, spec,
+                        turn_text, has_tool_result,
+                    )
+                    outcome = result.pop("_emulation_outcome", None) or {"kind": "text", "text": ""}
+                    _record_thread(
+                        key_id, session, account["id"], result, turns, next_first,
+                        user_count=next_count,
+                    )
+                    _persist_result_cookies(account["id"], result)
+                    vault.mark(account["id"], True, "")
+                    vault.touch(account)
+                    if outcome["kind"] == "tool_calls":
+                        for index, call in enumerate(outcome["calls"]):
+                            yield _sse({
+                                "id": cid, "object": "chat.completion.chunk", "created": created,
+                                "model": model,
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {"tool_calls": [{
+                                        "index": index,
+                                        "id": call["id"],
+                                        "type": "function",
+                                        "function": {
+                                            "name": call["function"]["name"],
+                                            "arguments": "",
+                                        },
+                                    }]},
+                                    "finish_reason": None,
+                                }],
+                            })
+                            arguments = call["function"].get("arguments") or "{}"
+                            for piece in _chunks(arguments, 32):
+                                yield _sse({
+                                    "id": cid, "object": "chat.completion.chunk",
+                                    "created": created, "model": model,
+                                    "choices": [{
+                                        "index": 0,
+                                        "delta": {"tool_calls": [{
+                                            "index": index,
+                                            "function": {"arguments": piece},
+                                        }]},
+                                        "finish_reason": None,
+                                    }],
+                                })
+                        finish_reason = "tool_calls"
+                        usage_text = " ".join(
+                            call["function"].get("arguments") or ""
+                            for call in outcome["calls"]
+                        )
+                    else:
+                        text_out = outcome["text"]
+                        for piece in _chunks(text_out, 24):
+                            yield _sse({
+                                "id": cid, "object": "chat.completion.chunk", "created": created,
+                                "model": model,
+                                "choices": [{
+                                    "index": 0, "delta": {"content": piece},
+                                    "finish_reason": None,
+                                }],
+                            })
+                        finish_reason = "stop"
+                        usage_text = text_out
+                    usage = _usage_for(result, client_prompt, usage_text)
+                    yield _sse({
+                        "id": cid, "object": "chat.completion.chunk", "created": created,
+                        "model": model,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                    })
+                    if include_usage:
+                        yield _sse({
+                            "id": cid, "object": "chat.completion.chunk",
+                            "created": created, "model": model,
+                            "choices": [], "usage": usage,
+                        })
+                    yield "data: [DONE]\n\n"
+                    return
+
+                streamed = ""
+                for delta in client.stream(
+                    account, client_prompt, thread_url=thread_url, references=refs,
+                ):
+                    streamed += delta
                     yield _sse({
                         "id": cid, "object": "chat.completion.chunk", "created": created,
                         "model": model,
@@ -1260,9 +1563,19 @@ def chat_completions(req: ChatRequest, request: Request, response: Response):
                     "model": model,
                     "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
                 })
+                if include_usage:
+                    yield _sse({
+                        "id": cid, "object": "chat.completion.chunk",
+                        "created": created, "model": model,
+                        "choices": [],
+                        "usage": _usage_for(result, client_prompt, streamed),
+                    })
                 yield "data: [DONE]\n\n"
             except Exception as e:  # noqa: BLE001
-                vault.mark(account["id"], False, str(e)[:200])
+                if isinstance(e, EmulationError):
+                    vault.mark(account["id"], True, f"erro: {str(e)[:200]}")
+                else:
+                    vault.mark(account["id"], False, str(e)[:200])
                 yield _sse({"error": {"message": str(e), "type": "server_error", "code": 502}})
                 yield "data: [DONE]\n\n"
             finally:
@@ -1276,29 +1589,57 @@ def chat_completions(req: ChatRequest, request: Request, response: Response):
         return StreamingResponse(generate(), media_type="text/event-stream", headers=headers)
 
     try:
-        result, account = _run_session(
-            lambda a: client.complete(a, prompt, thread_url=thread_url, references=refs),
-            account_id=record_account,
-            allowed=pin_allowed,
-        )
+        if emulating:
+            result, account = _run_session(
+                lambda a: _emulated_result(
+                    a, client_prompt, thread_url, refs, spec, turn_text, has_tool_result,
+                ),
+                account_id=record_account,
+                allowed=pin_allowed,
+            )
+        else:
+            result, account = _run_session(
+                lambda a: client.complete(a, client_prompt, thread_url=thread_url, references=refs),
+                account_id=record_account,
+                allowed=pin_allowed,
+            )
     except MuseAuthError as e:
         raise HTTPException(status_code=401, detail=str(e))
     except HTTPException:
         raise
+    except EmulationError as e:
+        raise HTTPException(status_code=502, detail="emulation_error: " + str(e))
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=502, detail="muse_client_error: " + str(e))
 
+    outcome = result.pop("_emulation_outcome", None)
     _record_thread(
         key_id, session, account["id"], result, turns, next_first,
         user_count=next_count,
     )
     response.headers.update(_session_headers(session, account["id"], result.get("thread_url")))
-    text = result.get("text", "")
-    usage = result.get("usage") or {
-        "prompt_tokens": max(1, len(prompt.split())),
-        "completion_tokens": max(1, len(text.split())),
-        "total_tokens": max(2, len(prompt.split()) + len(text.split())),
-    }
+    if outcome and outcome.get("kind") == "tool_calls":
+        calls = outcome["calls"]
+        usage = _usage_for(
+            result, client_prompt,
+            " ".join(call["function"].get("arguments") or "" for call in calls),
+        )
+        return {
+            "id": cid,
+            "object": "chat.completion",
+            "created": created,
+            "model": req.model or model,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": None, "tool_calls": calls},
+                    "finish_reason": "tool_calls",
+                }
+            ],
+            "usage": usage,
+        }
+    text = outcome["text"] if outcome else result.get("text", "")
+    usage = _usage_for(result, client_prompt, text)
     return {
         "id": cid,
         "object": "chat.completion",
@@ -1315,6 +1656,33 @@ def chat_completions(req: ChatRequest, request: Request, response: Response):
     }
 
 
+def _stringify_tool_output(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts: list[str] = []
+        for item in value:
+            if isinstance(item, dict):
+                if item.get("type") == "image" or "image_url" in item:
+                    parts.append("[imagem]")
+                elif item.get("text") is not None:
+                    parts.append(str(item.get("text")))
+                elif item.get("content") is not None:
+                    parts.append(_stringify_tool_output(item.get("content")))
+                else:
+                    parts.append(json.dumps(item, ensure_ascii=False))
+            else:
+                parts.append(str(item))
+        return "\n".join(part for part in parts if part)
+    if isinstance(value, dict):
+        if value.get("text") is not None:
+            return str(value.get("text"))
+        return json.dumps(value, ensure_ascii=False)
+    return str(value)
+
+
 def _responses_messages(req: ResponsesRequest) -> list[ChatMessage]:
     messages: list[ChatMessage] = []
     if req.instructions:
@@ -1329,17 +1697,34 @@ def _responses_messages(req: ResponsesRequest) -> list[ChatMessage]:
                 continue
             if not isinstance(item, dict):
                 continue
-            if item.get("role"):
-                messages.append(ChatMessage(role=item["role"], content=item.get("content")))
-            elif item.get("type") == "input_text":
-                messages.append(ChatMessage(role="user", content=item.get("text")))
-            elif item.get("type") in ("input_image", "image_url"):
-                messages.append(ChatMessage(role="user", content=[item]))
-            elif item.get("type") == "function_call_output":
+            kind = str(item.get("type") or "").lower()
+            if kind == "function_call":
+                call_id = str(item.get("call_id") or item.get("id") or ("call_" + uuid.uuid4().hex[:24]))
+                args = item.get("arguments")
+                if not isinstance(args, str):
+                    args = json.dumps(args if args is not None else {}, ensure_ascii=False)
+                messages.append(ChatMessage(role="assistant", content=None, tool_calls=[{
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": str(item.get("name") or ""), "arguments": args},
+                }]))
+                continue
+            if kind == "function_call_output":
                 messages.append(ChatMessage(
-                    role="user",
-                    content="Resultado da ferramenta:\n" + str(item.get("output") or ""),
+                    role="tool",
+                    content=_stringify_tool_output(item.get("output")),
+                    tool_call_id=str(item.get("call_id") or item.get("id") or ""),
+                    name=item.get("name"),
                 ))
+                continue
+            if kind == "reasoning":
+                continue
+            if item.get("role"):
+                messages.append(ChatMessage(role=str(item["role"]), content=item.get("content")))
+            elif kind == "input_text":
+                messages.append(ChatMessage(role="user", content=item.get("text")))
+            elif kind in ("input_image", "image_url"):
+                messages.append(ChatMessage(role="user", content=[item]))
     return messages
 
 
@@ -1358,19 +1743,71 @@ def _anthropic_messages(req: AnthropicRequest) -> list[ChatMessage]:
     if system:
         messages.append(ChatMessage(role="system", content=str(system)))
     for m in req.messages:
-        role = str(m.get("role") or "user")
+        role = str(m.get("role") or "user").strip().lower()
         content = m.get("content")
-        if isinstance(content, list):
-            parts = []
+        if role == "assistant":
+            if isinstance(content, list):
+                texts: list[str] = []
+                calls: list[dict[str, Any]] = []
+                for block in content:
+                    if not isinstance(block, dict):
+                        continue
+                    kind = str(block.get("type") or "text").lower()
+                    if kind == "text":
+                        text = str(block.get("text") or "")
+                        if text:
+                            texts.append(text)
+                    elif kind == "tool_use":
+                        args = block.get("input")
+                        if not isinstance(args, str):
+                            args = json.dumps(args if args is not None else {}, ensure_ascii=False)
+                        calls.append({
+                            "id": str(block.get("id") or ("call_" + uuid.uuid4().hex[:24])),
+                            "type": "function",
+                            "function": {"name": str(block.get("name") or ""), "arguments": args},
+                        })
+                text = "\n".join(texts).strip()
+                if calls:
+                    messages.append(ChatMessage(role="assistant", content=text or None, tool_calls=calls))
+                elif text:
+                    messages.append(ChatMessage(role="assistant", content=text))
+            elif content is not None:
+                messages.append(ChatMessage(role="assistant", content=str(content)))
+            continue
+        if role == "user" and isinstance(content, list):
+            texts = []
+            tool_messages: list[ChatMessage] = []
+            had_image = False
             for block in content:
                 if not isinstance(block, dict):
                     continue
-                if block.get("type") in (None, "text"):
-                    parts.append(str(block.get("text") or ""))
-                elif block.get("type") == "tool_result":
-                    parts.append("Resultado da ferramenta:\n" + str(block.get("content") or ""))
-            content = "\n".join(parts)
-        messages.append(ChatMessage(role=role, content=content))
+                kind = str(block.get("type") or "text").lower()
+                if kind == "text":
+                    text = str(block.get("text") or "")
+                    if text:
+                        texts.append(text)
+                elif kind == "image":
+                    had_image = True
+                elif kind == "tool_result":
+                    out = _stringify_tool_output(block.get("content"))
+                    if block.get("is_error"):
+                        out = "[erro da ferramenta] " + out
+                    tool_messages.append(ChatMessage(
+                        role="tool",
+                        content=out,
+                        tool_call_id=str(block.get("tool_use_id") or ""),
+                    ))
+            if texts:
+                messages.append(ChatMessage(role="user", content="\n".join(texts)))
+            elif had_image:
+                messages.append(ChatMessage(role="user", content="[imagem anexada]"))
+            messages.extend(tool_messages)
+            continue
+        if content is not None:
+            messages.append(ChatMessage(
+                role=role,
+                content=content if isinstance(content, str) else json.dumps(content, ensure_ascii=False),
+            ))
     return messages
 
 
@@ -1378,26 +1815,49 @@ def _anthropic_prompt(req: AnthropicRequest) -> str:
     return prompt_from(_anthropic_messages(req))
 
 
-def _responses_object(cid: str, model: str, text: str, usage: dict[str, int]) -> dict[str, Any]:
+def _responses_object(
+    cid: str, model: str, text: str, usage: dict[str, int],
+    tool_calls: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    output: list[dict[str, Any]] = []
+    if tool_calls:
+        for call in tool_calls:
+            call_id = str(call.get("id") or ("call_" + uuid.uuid4().hex[:24]))
+            item_id = "fc_" + call_id.split("_", 1)[-1]
+            fn = call.get("function") or {}
+            output.append({
+                "type": "function_call",
+                "id": item_id,
+                "call_id": call_id,
+                "name": str(fn.get("name") or ""),
+                "arguments": str(fn.get("arguments") or "{}"),
+                "status": "completed",
+            })
+    else:
+        output.append({
+            "type": "message",
+            "id": "msg_" + cid.split("_", 1)[-1],
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": text, "annotations": []}],
+        })
     return {
         "id": cid,
         "object": "response",
         "created_at": int(time.time()),
         "status": "completed",
         "model": model,
-        "output": [{
-            "type": "message",
-            "id": "msg_" + cid.split("_", 1)[-1],
-            "status": "completed",
-            "role": "assistant",
-            "content": [{"type": "output_text", "text": text, "annotations": []}],
-        }],
+        "output": output,
         "usage": {
             "input_tokens": usage["prompt_tokens"],
             "output_tokens": usage["completion_tokens"],
             "total_tokens": usage["total_tokens"],
         },
     }
+
+
+def _responses_sse(event: str, payload: dict[str, Any]) -> str:
+    return "event: " + event + "\ndata: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
 
 
 @app.post("/v1/responses", dependencies=[Depends(require_key)])
@@ -1409,6 +1869,11 @@ def responses_api(req: ResponsesRequest, request: Request, response: Response):
     _check_model(scope, "muse-spark")
     allowed = _allowed_accounts(scope)
     key_id = _key_id(scope)
+    spec = _prepare_emulation(
+        "responses", req.tools, req.tool_choice, _responses_response_format(req),
+        req.parallel_tool_calls, id_prefix="call_",
+    )
+    emulating = spec_is_active(spec)
     session = _session_from(request, req, messages)
     if req.previous_response_id and not session.get("explicit"):
         mapped = THREAD_STORE.session_for_response(req.previous_response_id, key_id)
@@ -1420,10 +1885,11 @@ def responses_api(req: ResponsesRequest, request: Request, response: Response):
             }
     record = _thread_for(key_id, session, allowed)
     prompt, turns, first_hash, same_thread = _prompt_for_thread(messages, record, session)
-    refs = _latest_user_image_refs(messages)
+    last_role = _last_non_system_role(messages)
+    refs = _latest_user_image_refs(messages) if last_role == "user" else []
     if not prompt.strip():
-        if refs:
-            prompt = "Analise a imagem anexada."
+        if refs or any((m.role or "").lower() == "user" for m in messages):
+            prompt = "Analise a mensagem anexada."
         else:
             raise HTTPException(status_code=400, detail="input_empty")
     record_account = record["account_id"] if record and same_thread else None
@@ -1432,6 +1898,8 @@ def responses_api(req: ResponsesRequest, request: Request, response: Response):
     next_count, next_first = _next_thread_state(record, session, turns, first_hash, same_thread)
     model = "muse-spark"
     cid = "resp_" + uuid.uuid4().hex[:24]
+    client_prompt = compose_prompt(prompt, spec) if emulating else prompt
+    turn_text, has_tool_result = _turn_context(messages, prompt)
 
     if req.stream:
         try:
@@ -1443,27 +1911,138 @@ def responses_api(req: ResponsesRequest, request: Request, response: Response):
 
         def generate():
             item_id = "msg_" + cid.split("_", 1)[-1]
-            text = ""
             try:
-                yield "event: response.created\ndata: " + json.dumps(
-                    {"type": "response.created", "response": {
+                yield _responses_sse("response.created", {
+                    "type": "response.created",
+                    "response": {
                         "id": cid, "object": "response", "status": "in_progress",
-                        "model": model, "output": []}}, ensure_ascii=False) + "\n\n"
-                yield "event: response.output_item.added\ndata: " + json.dumps(
-                    {"type": "response.output_item.added", "output_index": 0, "item": {
+                        "model": model, "output": [],
+                    },
+                })
+                if emulating:
+                    result = _emulated_result(
+                        account, client_prompt, thread_url, refs, spec,
+                        turn_text, has_tool_result,
+                    )
+                    outcome = result.pop("_emulation_outcome", None) or {"kind": "text", "text": ""}
+                    _record_thread(
+                        key_id, session, account["id"], result, turns, next_first,
+                        user_count=next_count,
+                    )
+                    THREAD_STORE.remember_response(cid, key_id, session["id"])
+                    _persist_result_cookies(account["id"], result)
+                    vault.mark(account["id"], True, "")
+                    vault.touch(account)
+                    if outcome["kind"] == "tool_calls":
+                        calls = outcome["calls"]
+                        for index, call in enumerate(calls):
+                            call_id = str(call["id"])
+                            call_item_id = "fc_" + call_id.split("_", 1)[-1]
+                            name = str(call["function"]["name"])
+                            arguments = str(call["function"]["arguments"])
+                            yield _responses_sse("response.output_item.added", {
+                                "type": "response.output_item.added",
+                                "output_index": index,
+                                "item": {
+                                    "type": "function_call", "id": call_item_id,
+                                    "call_id": call_id, "name": name,
+                                    "arguments": "", "status": "in_progress",
+                                },
+                            })
+                            for piece in _chunks(arguments, 32):
+                                yield _responses_sse("response.function_call_arguments.delta", {
+                                    "type": "response.function_call_arguments.delta",
+                                    "item_id": call_item_id,
+                                    "output_index": index,
+                                    "delta": piece,
+                                })
+                            yield _responses_sse("response.function_call_arguments.done", {
+                                "type": "response.function_call_arguments.done",
+                                "item_id": call_item_id,
+                                "output_index": index,
+                                "arguments": arguments,
+                            })
+                            yield _responses_sse("response.output_item.done", {
+                                "type": "response.output_item.done",
+                                "output_index": index,
+                                "item": {
+                                    "type": "function_call", "id": call_item_id,
+                                    "call_id": call_id, "name": name,
+                                    "arguments": arguments, "status": "completed",
+                                },
+                            })
+                        usage = _usage_for(
+                            result, client_prompt,
+                            " ".join(c["function"].get("arguments") or "" for c in calls),
+                        )
+                        final = _responses_object(cid, model, "", usage, tool_calls=calls)
+                        yield _responses_sse("response.completed", {
+                            "type": "response.completed", "response": final,
+                        })
+                        return
+                    text_out = outcome["text"]
+                    yield _responses_sse("response.output_item.added", {
+                        "type": "response.output_item.added", "output_index": 0,
+                        "item": {
+                            "type": "message", "id": item_id, "status": "in_progress",
+                            "role": "assistant", "content": [],
+                        },
+                    })
+                    yield _responses_sse("response.content_part.added", {
+                        "type": "response.content_part.added", "item_id": item_id,
+                        "output_index": 0, "content_index": 0,
+                        "part": {"type": "output_text", "text": "", "annotations": []},
+                    })
+                    for piece in _chunks(text_out, 24):
+                        yield _responses_sse("response.output_text.delta", {
+                            "type": "response.output_text.delta", "item_id": item_id,
+                            "output_index": 0, "content_index": 0, "delta": piece,
+                        })
+                    yield _responses_sse("response.output_text.done", {
+                        "type": "response.output_text.done", "item_id": item_id,
+                        "output_index": 0, "content_index": 0, "text": text_out,
+                    })
+                    yield _responses_sse("response.content_part.done", {
+                        "type": "response.content_part.done", "item_id": item_id,
+                        "output_index": 0, "content_index": 0,
+                        "part": {"type": "output_text", "text": text_out, "annotations": []},
+                    })
+                    yield _responses_sse("response.output_item.done", {
+                        "type": "response.output_item.done", "output_index": 0,
+                        "item": {
+                            "type": "message", "id": item_id, "status": "completed",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": text_out, "annotations": []}],
+                        },
+                    })
+                    usage = _usage_for(result, client_prompt, text_out)
+                    final = _responses_object(cid, model, text_out, usage)
+                    yield _responses_sse("response.completed", {
+                        "type": "response.completed", "response": final,
+                    })
+                    return
+
+                yield _responses_sse("response.output_item.added", {
+                    "type": "response.output_item.added", "output_index": 0,
+                    "item": {
                         "type": "message", "id": item_id, "status": "in_progress",
-                        "role": "assistant", "content": []}}, ensure_ascii=False) + "\n\n"
-                yield "event: response.content_part.added\ndata: " + json.dumps(
-                    {"type": "response.content_part.added", "item_id": item_id,
-                     "output_index": 0, "content_index": 0,
-                     "part": {"type": "output_text", "text": "", "annotations": []}},
-                    ensure_ascii=False) + "\n\n"
-                for delta in client.stream(account, prompt, thread_url=thread_url, references=refs):
+                        "role": "assistant", "content": [],
+                    },
+                })
+                yield _responses_sse("response.content_part.added", {
+                    "type": "response.content_part.added", "item_id": item_id,
+                    "output_index": 0, "content_index": 0,
+                    "part": {"type": "output_text", "text": "", "annotations": []},
+                })
+                text = ""
+                for delta in client.stream(
+                    account, client_prompt, thread_url=thread_url, references=refs,
+                ):
                     text += delta
-                    yield "event: response.output_text.delta\ndata: " + json.dumps(
-                        {"type": "response.output_text.delta", "item_id": item_id,
-                         "output_index": 0, "content_index": 0, "delta": delta},
-                        ensure_ascii=False) + "\n\n"
+                    yield _responses_sse("response.output_text.delta", {
+                        "type": "response.output_text.delta", "item_id": item_id,
+                        "output_index": 0, "content_index": 0, "delta": delta,
+                    })
                 result = getattr(client, "last_result", None) or {}
                 _record_thread(
                     key_id, session, account["id"], result, turns, next_first,
@@ -1473,23 +2052,21 @@ def responses_api(req: ResponsesRequest, request: Request, response: Response):
                 _persist_result_cookies(account["id"], result)
                 vault.mark(account["id"], True, "")
                 vault.touch(account)
-                yield "event: response.output_text.done\ndata: " + json.dumps(
-                    {"type": "response.output_text.done", "item_id": item_id,
-                     "output_index": 0, "content_index": 0, "text": text},
-                    ensure_ascii=False) + "\n\n"
-                usage = result.get("usage") or {}
-                final = _responses_object(cid, model, text, {
-                    "prompt_tokens": usage.get("prompt_tokens", 0),
-                    "completion_tokens": usage.get("completion_tokens", 0),
-                    "total_tokens": usage.get("total_tokens", 0),
+                yield _responses_sse("response.output_text.done", {
+                    "type": "response.output_text.done", "item_id": item_id,
+                    "output_index": 0, "content_index": 0, "text": text,
                 })
-                yield "event: response.completed\ndata: " + json.dumps(
-                    {"type": "response.completed", "response": final},
-                    ensure_ascii=False) + "\n\n"
+                usage = _usage_for(result, client_prompt, text)
+                final = _responses_object(cid, model, text, usage)
+                yield _responses_sse("response.completed", {
+                    "type": "response.completed", "response": final,
+                })
             except Exception as e:  # noqa: BLE001
-                vault.mark(account["id"], False, str(e)[:200])
-                yield "event: error\ndata: " + json.dumps(
-                    {"type": "error", "message": str(e)}) + "\n\n"
+                if isinstance(e, EmulationError):
+                    vault.mark(account["id"], True, f"erro: {str(e)[:200]}")
+                else:
+                    vault.mark(account["id"], False, str(e)[:200])
+                yield _responses_sse("error", {"type": "error", "message": str(e)})
             finally:
                 POOL.release(account["id"])
 
@@ -1501,30 +2078,46 @@ def responses_api(req: ResponsesRequest, request: Request, response: Response):
         return StreamingResponse(generate(), media_type="text/event-stream", headers=headers)
 
     try:
-        result, account = _run_session(
-            lambda a: client.complete(a, prompt, thread_url=thread_url, references=refs),
-            account_id=record_account,
-            allowed=pin_allowed,
-        )
+        if emulating:
+            result, account = _run_session(
+                lambda a: _emulated_result(
+                    a, client_prompt, thread_url, refs, spec, turn_text, has_tool_result,
+                ),
+                account_id=record_account,
+                allowed=pin_allowed,
+            )
+        else:
+            result, account = _run_session(
+                lambda a: client.complete(a, client_prompt, thread_url=thread_url, references=refs),
+                account_id=record_account,
+                allowed=pin_allowed,
+            )
     except MuseAuthError as e:
         raise HTTPException(status_code=401, detail=str(e))
     except HTTPException:
         raise
+    except EmulationError as e:
+        raise HTTPException(status_code=502, detail="emulation_error: " + str(e))
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=502, detail="muse_client_error: " + str(e))
+
+    outcome = result.pop("_emulation_outcome", None)
     _record_thread(
         key_id, session, account["id"], result, turns, next_first,
         user_count=next_count,
     )
     THREAD_STORE.remember_response(cid, key_id, session["id"])
     response.headers.update(_session_headers(session, account["id"], result.get("thread_url")))
-    text = result.get("text", "")
-    usage = result.get("usage") or {}
-    return _responses_object(cid, model, text, {
-        "prompt_tokens": usage.get("prompt_tokens", 0),
-        "completion_tokens": usage.get("completion_tokens", 0),
-        "total_tokens": usage.get("total_tokens", 0),
-    })
+    if outcome and outcome.get("kind") == "tool_calls":
+        calls = outcome["calls"]
+        usage = _usage_for(
+            result, client_prompt,
+            " ".join(call["function"].get("arguments") or "" for call in calls),
+        )
+        return _responses_object(cid, model, "", usage, tool_calls=calls)
+    text = outcome["text"] if outcome else result.get("text", "")
+    usage = _usage_for(result, client_prompt, text)
+    return _responses_object(cid, model, text, usage)
 
 
 @app.post("/v1/messages", dependencies=[Depends(require_anthropic_key)])
@@ -1536,13 +2129,18 @@ def anthropic_messages(req: AnthropicRequest, request: Request, response: Respon
     _check_model(scope, "muse-spark")
     allowed = _allowed_accounts(scope)
     key_id = _key_id(scope)
+    spec = _prepare_emulation(
+        "anthropic", req.tools, req.tool_choice, req.response_format,
+        None, id_prefix="toolu_",
+    )
+    emulating = spec_is_active(spec)
     session = _session_from(request, req, messages)
     record = _thread_for(key_id, session, allowed)
     prompt, turns, first_hash, same_thread = _prompt_for_thread(messages, record, session)
     refs = _anthropic_user_image_refs(req.messages)
     if not prompt.strip():
-        if refs:
-            prompt = "Analise a imagem anexada."
+        if refs or any((m.role or "").lower() == "user" for m in messages):
+            prompt = "Analise a mensagem anexada."
         else:
             raise HTTPException(status_code=400, detail="messages_empty")
     record_account = record["account_id"] if record and same_thread else None
@@ -1551,6 +2149,27 @@ def anthropic_messages(req: AnthropicRequest, request: Request, response: Respon
     next_count, next_first = _next_thread_state(record, session, turns, first_hash, same_thread)
     model = "muse-spark"
     cid = "msg_" + uuid.uuid4().hex[:24]
+    client_prompt = compose_prompt(prompt, spec) if emulating else prompt
+    turn_text, has_tool_result = _turn_context(messages, prompt)
+
+    def _tool_use_blocks(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        blocks: list[dict[str, Any]] = []
+        for call in calls:
+            fn = call.get("function") or {}
+            raw = fn.get("arguments") or "{}"
+            try:
+                parsed = json.loads(raw) if isinstance(raw, str) else raw
+            except Exception:  # noqa: BLE001
+                parsed = {}
+            if not isinstance(parsed, dict):
+                parsed = {}
+            blocks.append({
+                "type": "tool_use",
+                "id": str(call.get("id") or ("toolu_" + uuid.uuid4().hex[:24])),
+                "name": str(fn.get("name") or ""),
+                "input": parsed,
+            })
+        return blocks
 
     if req.stream:
         try:
@@ -1561,7 +2180,6 @@ def anthropic_messages(req: AnthropicRequest, request: Request, response: Respon
             raise HTTPException(status_code=401, detail=str(e))
 
         def generate():
-            text = ""
             try:
                 yield "event: message_start\ndata: " + json.dumps({
                     "type": "message_start",
@@ -1570,11 +2188,78 @@ def anthropic_messages(req: AnthropicRequest, request: Request, response: Respon
                                 "stop_sequence": None,
                                 "usage": {"input_tokens": 0, "output_tokens": 0}},
                 }, ensure_ascii=False) + "\n\n"
+                if emulating:
+                    result = _emulated_result(
+                        account, client_prompt, thread_url, refs, spec,
+                        turn_text, has_tool_result,
+                    )
+                    outcome = result.pop("_emulation_outcome", None) or {"kind": "text", "text": ""}
+                    _record_thread(
+                        key_id, session, account["id"], result, turns, next_first,
+                        user_count=next_count,
+                    )
+                    _persist_result_cookies(account["id"], result)
+                    vault.mark(account["id"], True, "")
+                    vault.touch(account)
+                    if outcome["kind"] == "tool_calls":
+                        calls = outcome["calls"]
+                        for index, call in enumerate(calls):
+                            block = _tool_use_blocks([call])[0]
+                            yield "event: content_block_start\ndata: " + json.dumps({
+                                "type": "content_block_start", "index": index,
+                                "content_block": {
+                                    "type": "tool_use", "id": block["id"],
+                                    "name": block["name"], "input": {},
+                                },
+                            }, ensure_ascii=False) + "\n\n"
+                            arguments = str((call.get("function") or {}).get("arguments") or "{}")
+                            for piece in _chunks(arguments, 32):
+                                yield "event: content_block_delta\ndata: " + json.dumps({
+                                    "type": "content_block_delta", "index": index,
+                                    "delta": {"type": "input_json_delta", "partial_json": piece},
+                                }, ensure_ascii=False) + "\n\n"
+                            yield "event: content_block_stop\ndata: " + json.dumps({
+                                "type": "content_block_stop", "index": index,
+                            }, ensure_ascii=False) + "\n\n"
+                        stop_reason = "tool_use"
+                        usage_text = " ".join(
+                            str((c.get("function") or {}).get("arguments") or "")
+                            for c in calls
+                        )
+                    else:
+                        text_out = outcome["text"]
+                        yield "event: content_block_start\ndata: " + json.dumps({
+                            "type": "content_block_start", "index": 0,
+                            "content_block": {"type": "text", "text": ""},
+                        }, ensure_ascii=False) + "\n\n"
+                        for piece in _chunks(text_out, 24):
+                            yield "event: content_block_delta\ndata: " + json.dumps({
+                                "type": "content_block_delta", "index": 0,
+                                "delta": {"type": "text_delta", "text": piece},
+                            }, ensure_ascii=False) + "\n\n"
+                        yield "event: content_block_stop\ndata: " + json.dumps({
+                            "type": "content_block_stop", "index": 0,
+                        }, ensure_ascii=False) + "\n\n"
+                        stop_reason = "end_turn"
+                        usage_text = text_out
+                    usage = _usage_for(result, client_prompt, usage_text)
+                    yield "event: message_delta\ndata: " + json.dumps({
+                        "type": "message_delta",
+                        "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+                        "usage": {"output_tokens": usage["completion_tokens"]},
+                    }, ensure_ascii=False) + "\n\n"
+                    yield "event: message_stop\ndata: " + json.dumps(
+                        {"type": "message_stop"}, ensure_ascii=False) + "\n\n"
+                    return
+
                 yield "event: content_block_start\ndata: " + json.dumps({
                     "type": "content_block_start", "index": 0,
                     "content_block": {"type": "text", "text": ""},
                 }, ensure_ascii=False) + "\n\n"
-                for delta in client.stream(account, prompt, thread_url=thread_url, references=refs):
+                text = ""
+                for delta in client.stream(
+                    account, client_prompt, thread_url=thread_url, references=refs,
+                ):
                     text += delta
                     yield "event: content_block_delta\ndata: " + json.dumps({
                         "type": "content_block_delta", "index": 0,
@@ -1590,16 +2275,19 @@ def anthropic_messages(req: AnthropicRequest, request: Request, response: Respon
                 vault.touch(account)
                 yield "event: content_block_stop\ndata: " + json.dumps({
                     "type": "content_block_stop", "index": 0}, ensure_ascii=False) + "\n\n"
-                usage = result.get("usage") or {}
+                usage = _usage_for(result, client_prompt, text)
                 yield "event: message_delta\ndata: " + json.dumps({
                     "type": "message_delta",
                     "delta": {"stop_reason": "end_turn", "stop_sequence": None},
-                    "usage": {"output_tokens": usage.get("completion_tokens", 0)},
+                    "usage": {"output_tokens": usage["completion_tokens"]},
                 }, ensure_ascii=False) + "\n\n"
                 yield "event: message_stop\ndata: " + json.dumps(
                     {"type": "message_stop"}, ensure_ascii=False) + "\n\n"
             except Exception as e:  # noqa: BLE001
-                vault.mark(account["id"], False, str(e)[:200])
+                if isinstance(e, EmulationError):
+                    vault.mark(account["id"], True, f"erro: {str(e)[:200]}")
+                else:
+                    vault.mark(account["id"], False, str(e)[:200])
                 yield "event: error\ndata: " + json.dumps(
                     {"type": "error", "error": {"type": "api_error", "message": str(e)}},
                     ensure_ascii=False) + "\n\n"
@@ -1614,24 +2302,58 @@ def anthropic_messages(req: AnthropicRequest, request: Request, response: Respon
         return StreamingResponse(generate(), media_type="text/event-stream", headers=headers)
 
     try:
-        result, account = _run_session(
-            lambda a: client.complete(a, prompt, thread_url=thread_url, references=refs),
-            account_id=record_account,
-            allowed=pin_allowed,
-        )
+        if emulating:
+            result, account = _run_session(
+                lambda a: _emulated_result(
+                    a, client_prompt, thread_url, refs, spec, turn_text, has_tool_result,
+                ),
+                account_id=record_account,
+                allowed=pin_allowed,
+            )
+        else:
+            result, account = _run_session(
+                lambda a: client.complete(a, client_prompt, thread_url=thread_url, references=refs),
+                account_id=record_account,
+                allowed=pin_allowed,
+            )
     except MuseAuthError as e:
         raise HTTPException(status_code=401, detail=str(e))
     except HTTPException:
         raise
+    except EmulationError as e:
+        raise HTTPException(status_code=502, detail="emulation_error: " + str(e))
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=502, detail="muse_client_error: " + str(e))
+
+    outcome = result.pop("_emulation_outcome", None)
     _record_thread(
         key_id, session, account["id"], result, turns, next_first,
         user_count=next_count,
     )
     response.headers.update(_session_headers(session, account["id"], result.get("thread_url")))
-    text = result.get("text", "")
     usage = result.get("usage") or {}
+    if outcome and outcome.get("kind") == "tool_calls":
+        calls = outcome["calls"]
+        blocks = _tool_use_blocks(calls)
+        usage_obj = _usage_for(
+            result, client_prompt,
+            " ".join(str((c.get("function") or {}).get("arguments") or "") for c in calls),
+        )
+        return {
+            "id": cid,
+            "type": "message",
+            "role": "assistant",
+            "model": req.model or model,
+            "content": blocks,
+            "stop_reason": "tool_use",
+            "stop_sequence": None,
+            "usage": {
+                "input_tokens": usage_obj["prompt_tokens"],
+                "output_tokens": usage_obj["completion_tokens"],
+            },
+        }
+    text = outcome["text"] if outcome else result.get("text", "")
+    usage_obj = _usage_for(result, client_prompt, text)
     return {
         "id": cid,
         "type": "message",
@@ -1641,14 +2363,14 @@ def anthropic_messages(req: AnthropicRequest, request: Request, response: Respon
         "stop_reason": "end_turn",
         "stop_sequence": None,
         "usage": {
-            "input_tokens": usage.get("prompt_tokens", 0),
-            "output_tokens": usage.get("completion_tokens", 0),
+            "input_tokens": usage_obj["prompt_tokens"],
+            "output_tokens": usage_obj["completion_tokens"],
         },
     }
 
 
 PUBLIC_BASE = os.environ.get("MUSE_ROUTER_PUBLIC_BASE", "http://127.0.0.1:8787").rstrip("/")
-TASKS_FILE = Path(__file__).resolve().parent / "data" / "tasks.json"
+TASKS_FILE = DATA_DIR / "tasks.json"
 TASKS: dict[str, dict[str, Any]] = {}
 TASKS_LOCK = threading.Lock()
 
