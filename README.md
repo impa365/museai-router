@@ -43,17 +43,17 @@ museai-router/
 
 | Parte | Estado |
 |---|---|
-| Receber cookies da extensão | ✅ pronto |
+| Receber cookies da extensão | ✅ pronto (v0.3.1 mostra `__Host-hatch_one_tap`) |
 | Cofre criptografado (Fernet) | ✅ pronto |
-| Renovação de sessão via `/api/session` (sem navegador) | ✅ pronto |
+| Renovação de sessão via `/api/session` + One-Tap 30d/90d (sem navegador) | ✅ pronto (v0.7.0) |
 | `GET /health`, `GET /accounts` | ✅ pronto |
-| `GET /v1/models` | ✅ pronto |
-| `POST /v1/chat/completions` (normal + SSE) | ✅ funcionando com o muse.ai real |
-| `POST /v1/responses` (Codex) | ✅ texto |
-| `POST /v1/messages` (Claude/Anthropic) | ✅ texto |
-| `POST /v1/images/generations` + `/v1/images/edits` | ✅ imagem em 1600px |
+| `GET /v1/models` (inclui `muse-image-2.0` / `muse-video-2.0`) | ✅ pronto |
+| `POST /v1/chat/completions` (normal + SSE + imagens no chat) | ✅ funcionando com o muse.ai real |
+| `POST /v1/responses` (Codex) | ✅ texto + imagens |
+| `POST /v1/messages` (Claude/Anthropic) | ✅ texto + imagens |
+| `POST /v1/images/generations` + `/v1/images/edits` | ✅ imagem em 1600px, Muse Image 2, múltiplas referências (até 10) |
 | `POST /v1/images/tasks` (assíncrono) | ✅ fila + polling |
-| `POST /v1/videos` + polling + `/content` | ✅ vídeo real |
+| `POST /v1/videos` + polling + `/content` | ✅ Muse Video 2: 4–30s, 6 proporções, áudio, edição/continuação |
 | Streaming real (deltas do DOM) | ✅ chat, responses e messages |
 | Multi-conta + failover + proxy por conta | ✅ |
 | API keys por conta/modelo (escopo estrito) | ✅ |
@@ -62,9 +62,9 @@ museai-router/
 | API key gerenciável + CORS restrito | ✅ |
 | Doação PIX (QR + copia e cola) | ✅ `/donate` |
 | Leitura de quota do muse.ai | ✅ `/accounts/{id}/quota` |
-| Cliente Playwright (página quente por conta) | ✅ funcionando |
+| Cliente Playwright (página quente por conta) | ✅ funcionando (adaptado ao muse.ai de dez/2026) |
 
-No modo `mock`, a API responde `"[mock:...] Recebi: ..."` para você testar o fluxo inteiro sem o muse.ai.
+No modo `mock`, a API responde `"[mock:...] Recebi: ..."` para você testar o fluxo inteiro sem o muse.ai (chat, streaming, responses, messages, imagens, edições, tarefas e vídeos).
 
 > Parte da lógica foi adaptada do projeto MIT **muse2api** (https://github.com/czg86389-hub/muse2api): renovação via `/api/session`, envio pelo botão real do composer, captura por `hatch-agent-bubble-bg`, polling com Stop, anexos e abertura do viewer para pegar a imagem original.
 
@@ -227,12 +227,16 @@ curl -X POST http://127.0.0.1:8787/v1/messages `
 
 Aceita `x-api-key` ou `Authorization: Bearer`. Também suporta `stream: true` (`message_start`, `content_block_delta`, `message_stop`).
 
+**Imagens no chat (multimodal):** em `/v1/chat/completions`, `/v1/responses` (`input_image`) e `/v1/messages` (bloco `image`), imagens da última mensagem do usuário (`image_url`/base64) são anexadas de verdade no muse.ai. O texto recebe um fallback "Analise a imagem anexada." quando o turno é só imagem.
+
+**Clientes agênticos:** o router expõe só o texto do chat (não há `tool_calls` nativo). Peça no início da mensagem: `Responda em texto puro, sem criar aplicativos e sem usar o canvas:` — senão o agente do muse.ai pode criar um app no canvas da nuvem em vez de devolver código. Prompts de sistema longos tendem a atrapalhar essa regra; mantenha curto.
+
 ### Imagens (`/v1/images/generations`)
 
 ```powershell
 curl -X POST http://127.0.0.1:8787/v1/images/generations `
   -H "Content-Type: application/json" `
-  -d '{\"model\":\"muse-image\",\"prompt\":\"Um cubo azul minimalista\",\"size\":\"1:1\"}'
+  -d '{\"model\":\"muse-image-2.0\",\"prompt\":\"Um cubo azul minimalista\",\"size\":\"1:1\"}'
 ```
 
 Resposta:
@@ -241,10 +245,12 @@ Resposta:
 {"created":1796876241,"data":[{"url":"http://127.0.0.1:8787/v1/media/....webp","kind":"image","width":1600,"height":1600}]}
 ```
 
+- `model`: `muse-image` ou o nome oficial novo `muse-image-2.0` (alias; o site roteia para o Muse Image 2).
 - `size`/`aspect_ratio`: `1:1`, `16:9`, `9:16`, `4:3`, `3:4`.
 - `response_format: "b64_json"` devolve base64 em vez de URL.
-- `images`: lista de URLs, data URLs ou base64 para edição/estilo (até 10, 40 MiB cada).
-- O router abre o viewer do muse.ai para pegar a imagem original (1600px), não o thumbnail de 498px.
+- `images` / `videos` / `audios` / `files` (ou `reference_image`/`image`): até 10 referências, 40 MiB cada (100 MiB no total). URLs, data URLs ou base64; `images` pode misturar tipos (detectados pelo MIME). Imagens acima do orçamento inline do composer (~8 MiB) são recomprimidas para JPEG automaticamente com Pillow. Referências podem ser citadas no prompt como `@Image1`, `@Video1`, `@Audio1` (ou `[Imagem1]` etc. — o router adiciona a legenda de anexos).
+- O prompt inclui instrução de entrega direta (sem o assistente parar para perguntar) e proteção contra usar imagens do histórico.
+- O router abre o viewer do muse.ai **só dentro do diálogo** para pegar a imagem original (1600px), não o thumbnail de 498px, e ignora imagens já existentes/referências do usuário.
 
 ### Edição de imagem (`/v1/images/edits`)
 
@@ -271,8 +277,11 @@ curl http://127.0.0.1:8787/v1/videos/task_...
 curl -L http://127.0.0.1:8787/v1/videos/task_.../content -o video.mp4
 ```
 
-- `images`: imagem inicial ou referências (data URL/URL/base64).
-- **Duração máxima: 60s por geração.** É o limite do próprio muse.ai. Acima disso a tarefa é recusada com `400 muse_video_max_duration` (o muse.ai pararia em 60s e perguntaria se pode continuar; a automação não responde essa pergunta e ficaria presa). Para um vídeo maior, gere em partes e junte fora do router.
+- `model`: `muse-video` ou o nome oficial novo `muse-video-2.0` (alias; ambos usam o Muse Video 2 do site).
+- **Duração: 4–30 segundos** (padrão 6). O Muse Video 2 (Meta, 16/12/2026) gera clipes de até 30s com áudio sincronizado; acima de 30s a tarefa é recusada com `400 muse_video_max_duration` (o assistente do muse.ai perguntaria se pode continuar e a automação ficaria presa). Para um vídeo maior, gere em partes e junte fora do router. O timeout padrão sobe por faixa: 420s (≤12s), 600s (≤20s) e 840s (>20s), ou use `timeout`.
+- `aspect_ratio` / `size`: aceita as 6 proporções do Muse Video 2 (`21:9`, `16:9`, `4:3`, `1:1`, `3:4`, `9:16`) ou dimensões `LxA` (ex.: `1280x720`, `1080x1920`), escolhendo a proporção mais próxima.
+- `images`, `videos`, `audios`, `files` (ou `reference_image`/`image_url`/`image`): referências em URL/data URL/base64, até 10 no total. `images` pode misturar tipos; o router identifica pelo MIME. Imagens acima do orçamento inline (~8 MiB no composer) são recomprimidas para JPEG antes do upload.
+- `video_mode`: `extend` continua do último quadro do vídeo de referência; `edit` modifica o vídeo sem continuar. No modo `edit` o vídeo de referência vai como primeiro anexo. Também dá para escrever a instrução no prompt.
 - `resolution` e `size` são pedidos em texto ao muse.ai; o router **não** limita nem reamostra a resolução — ele baixa o arquivo original que o muse.ai entregar.
 - A duração real pode variar (pedimos 5s e o muse.ai entregou 10s).
 - O vídeo fica em `data/media/` e é servido em `/v1/media/{arquivo}`.
@@ -280,20 +289,22 @@ curl -L http://127.0.0.1:8787/v1/videos/task_.../content -o video.mp4
 
 > O mesmo Chromium atende chat, imagem e vídeo, então as requisições são serializadas. Um vídeo em andamento bloqueia chats até terminar. Se todas as contas estiverem ocupadas além da espera, a API responde `429 muse_accounts_busy` com `Retry-After` — não é falta de conta nem erro de resolução.
 
-#### Como o vídeo é detectado
+#### Como o vídeo é detectado (muse.ai pós-16/12/2026)
 
-O router procura o resultado em várias camadas, porque o muse.ai nem sempre entrega um `<video src="...">` simples:
+O muse.ai passou a mostrar o vídeo como um cartão/capa lazy (`data-hatch-video-wrapper`); o `<video>` real só é montado ao abrir o player. O router:
 
-1. `vSrc` do `<video>`, incluindo `<source>` e `data-src`;
-2. link direto `.mp4/.webm/.mov` na resposta ou no anexo;
-3. capa/poster clicável: abre o player e lê o `<video>` ou o link de download;
-4. URL de vídeo capturada da rede da própria página (quando o player usa `blob:`/MSE).
+1. aceita `vSrc` de `<video>`, `<source>` e `data-src`, ou link direto `.mp4/.webm/.mov`;
+2. quando o anexo é só capa, **abre o viewer** e lê o `<video>` tocável dentro do diálogo (`role=dialog`/`aria-modal`, com `videoWidth/Height` e `duration`), com fallback para a URL do `<video>` do diálogo se o metadata demorar; depois fecha o viewer;
+3. captura URLs de vídeo da rede da própria página como última reserva;
+4. nunca usa a capa como se fosse o vídeo final; se o viewer falhar 4 vezes seguidas no mesmo cartão, aborta e libera a conta em vez de esperar o timeout inteiro.
 
-O `status_detail` da tarefa mostra a etapa (`enviando prompt`, `aguardando vídeo`, `vídeo detectado`, `baixando arquivo`). Se o tempo esgotar ou o download falhar, o router grava `data/debug/{video|image}_<data>/` com `diagnostico.json`, `tela.png` e `pagina.html` (contém o texto da conversa; fica só no seu computador). O console também registra a cada 15s: anexos, vídeos, previews e URLs de vídeo encontradas.
+Mensagens de status ("vou gerar…", "ficou pronto") não são tratadas como recusa: o router espera o anexo real (até 30s depois de um "ficou pronto") e só falha rápido em recusa explícita, falta de cota (24h/7 dias) ou serviço indisponível. Quando o assistente oferece "usar o canal interno" em vez do MuseGate, o router já autoriza no prompt e clica na opção automaticamente como fallback.
+
+O `status_detail` da tarefa mostra a etapa (`enviando prompt`, `aguardando vídeo`, `abrindo o player do vídeo`, `vídeo detectado`, `baixando arquivo`). Se o tempo esgotar ou o download falhar, o router grava `data/debug/{video|image}_<data>/` com `diagnostico.json`, `tela.png` e `pagina.html` (contém o texto da conversa; fica só no seu computador). O console também registra a cada 15s: anexos, vídeos, previews e URLs de vídeo encontradas.
 
 O avatar do painel de status do muse.ai (`hatch-status-panel` / `avatar-layer`), o vídeo de boas-vindas e qualquer mídia antes da última mensagem do usuário são ignorados. O anexo do chat tem prioridade e, no player, o vídeo do diálogo vence o avatar.
 
-Validação real em 2026-12-12: pedidos de 5s e 10s em 16:9 entregues em **1280×720, H.264/AAC**, com o conteúdo pedido (bicicleta vermelha e cachorro na neve).
+Validação real em 2026-12-12 (versão anterior, UI antiga): pedidos de 5s e 10s em 16:9 entregues em **1280×720, H.264/AAC**. A compatibilidade com o Muse Video 2 / Muse Image 2 (17–25/12/2026) foi adaptada a partir dos mesmos seletores e correções do muse2api upstream; os testes offline/mock cobrem os novos caminhos — a validação com conta real precisa ser refeita com uma sessão reimportada.
 
 ### URL pública
 
@@ -341,7 +352,7 @@ Crie em **Painel → API keys**. Cada key escolhe:
 
 A key só enxerga as contas escolhidas. Se a conta permitida estiver ocupada, a requisição espera e, se estourar a espera, falha com `429 muse_accounts_busy`; se não houver conta válida, falha com `409 no_muse_account_available`. Em nenhum caso usa outra conta. Se a conta do muse.ai foi reimportada (id novo), a key antiga aponta para um id que não existe mais: o router responde `409 api_key_account_scope_invalid` e basta editar a key no painel. Tarefas de imagem/vídeo também ficam presas à key que as criou.
 
-Variáveis úteis: `MUSE_ROUTER_MAX_VIDEO_SECONDS` (padrão 60), `MUSE_ROUTER_MEDIA_QUEUE_SECONDS` (padrão 3600).
+Variáveis úteis: `MUSE_ROUTER_MAX_VIDEO_SECONDS` (padrão 30), `MUSE_ROUTER_MEDIA_QUEUE_SECONDS` (padrão 3600).
 
 A chave bruta aparece **uma única vez**; o disco guarda só o hash. Se vazar, rotacione.
 
@@ -482,7 +493,8 @@ Com `stream: true`, o router lê o DOM a cada ~120ms e envia os deltas conforme 
 - O cofre fica em `data/vault.json`, criptografado com Fernet; a chave em `data/.key` (ou `MUSE_ROUTER_KEY`). **Nunca versione** `data/`.
 - No Windows, `data/` recebe ACL restrita ao usuário atual (`MUSE_ROUTER_HARDEN_DATA=0` desativa).
 - Cookie é a conta inteira. Use `127.0.0.1` ou HTTPS + API key.
-- O `hatch_vml` (~2 dias) é renovado automaticamente pelo `/api/session`; o `hatch_sess` (~30 dias) também é atualizado quando o muse.ai o rotaciona.
+- Renovação em duas camadas: o `/api/session` renova o `hatch_vml` (~48h) e acorda a VM; o `hatch_sess` (~30 dias, renovado +30d) e o `__Host-hatch_one_tap` (~90 dias, renovado +90d) são renovados silenciosamente pelo fluxo nativo **One-Tap** (`/api/auth/native/*`) quando entram em janela (15d/30d) ou quando `/api/session` devolve 401. Se o One-Tap for recusado (2FA, token já usado etc.), o router limpa o token e pede reimportação. A validade exibida é o menor entre `hatch_vml` e `hatch_sess`.
+- Cookies de handshake do login nativo (`hatch_native_auth_*`, etc.) são descartados e não vão para o cofre.
 - TLS usa o armazenamento de certificados do Windows via `truststore` (funciona atrás de proxy corporativo).
 - Se for expor na internet: coloque atrás de HTTPS (Caddy/Nginx), mantenha o serviço em `127.0.0.1`, use API key forte e não abra `/admin` sem TLS.
 - Use conta secundária para automação; a automação não é oficial e pode violar os termos do muse.ai.
@@ -492,20 +504,28 @@ Com `stream: true`, o router lê o DOM a cada ~120ms e envia os deltas conforme 
 ## 6. Como funciona o cliente Playwright
 
 1. Um único Chromium headless e uma página "quente" por conta.
-2. Cada request confere se a página está pronta (`textarea` + hydration + sem "Connecting...").
-3. O texto entra pelo setter nativo do `textarea` (React) e o envio é um clique no botão real do composer.
-4. A resposta é lida do último bubble `hatch-agent-bubble-bg`, com scroll no container virtualizado.
-5. O fim da geração é detectado pelo desaparecimento do botão Stop (ou 8s de silêncio).
-6. Depois da resposta, os cookies rotacionados são lidos do contexto e gravados no cofre.
+2. Cada request confere se a página está pronta (`textarea` + hydration + sem "Connecting..."); redirecionamento para `/login` vira `MuseAuthError`.
+3. O texto entra pelo setter nativo do `textarea` (React) e o envio é um clique no botão real do composer (com confirmação por bolha do usuário e reenvio se ficar preso no composer).
+4. A resposta é lida dos bubbles `hatch-agent-bubble-bg` depois da última mensagem do usuário, com scroll no container virtualizado. Com Stop visível (busca/raciocínio em várias etapas), o streaming tolera até 90s de silêncio; sem Stop, encerra em ~2s.
+5. O fim da geração de mídia é detectado pelo anexo real (e não por "ficou pronto"): claims de conclusão têm carência de 30s; recusa/cota/serviço indisponível falham rápido; opção de "canal interno" é clicada automaticamente; viewer de vídeo/imagem é isolado ao diálogo.
+6. Depois da resposta, os cookies rotacionados são lidos do contexto e gravados no cofre (inclusive pelo One-Tap).
+7. No modo `mock`, tudo roda offline: chat, streaming, responses, messages, imagens, edições, tarefas e vídeos (arquivos simulados).
 
 O endpoint `POST /accounts/{id}/probe` salva screenshot/HTML da página para depuração.
 
 ### Testes
 
 ```bash
-python tools/test_video_queue.py       # fila, 429/409/401, escopo da key, limite 60s
-python tools/test_media_detection.py   # detector de vídeo em DOM de mentira (Playwright)
+python tools/test_video_queue.py       # fila, 429/409/401, escopo da key, duração 4–30s
+python tools/test_v070.py              # prompts Muse Image/Video 2, refs, One-Tap, mock, classificador de mídia
+python tools/test_media_detection.py   # detector de vídeo/capa/viewer em DOM de mentira (Playwright)
 ```
+
+Testes ponta a ponta no modo mock (servidor local + requests):
+`GET /health`, `/v1/models`, `/connect/muse/cookie`, `/v1/chat/completions` (normal/stream),
+`/v1/responses`, `/v1/messages`, `/v1/images/generations`, `/v1/images/edits`,
+`/v1/images/tasks`, `/v1/videos` (inclui 400 >30s), `/v1/videos/{id}/content`,
+`/admin/login`, `/admin/status`, `/admin/keys` (escopo de modelo).
 
 ---
 
@@ -513,7 +533,7 @@ python tools/test_media_detection.py   # detector de vídeo em DOM de mentira (P
 
 | Método | Rota | Auth | O que faz |
 |---|---|---|---|
-| GET | `/health` | não | status |
+| GET | `/health` | não | status (inclui `version`, `video_max_seconds`, `one_tap_renewal`) |
 | POST | `/connect/muse/cookie` | sim* | recebe a sessão da extensão |
 | GET | `/accounts` | sessão/API key | lista contas (sem cookies) |
 | PATCH | `/accounts/{id}` | sessão/API key | label, enabled e proxy |
@@ -538,10 +558,10 @@ python tools/test_media_detection.py   # detector de vídeo em DOM de mentira (P
 | GET | `/donate/info` | não | BR Code PIX (copia e cola) |
 | GET | `/donate/qr.svg` | não | QR Code em SVG |
 | GET | `/donate/qr.png` | não | QR Code em PNG |
-| GET | `/v1/models` | não | modelos (spark, image, video) |
-| POST | `/v1/chat/completions` | API key* | chat (normal ou SSE real) |
-| POST | `/v1/responses` | API key* | Codex/Responses API (texto) |
-| POST | `/v1/messages` | API key* | Anthropic Messages API (texto) |
+| GET | `/v1/models` | não | modelos (spark, image, image-2.0, video, video-2.0) |
+| POST | `/v1/chat/completions` | API key* | chat (normal ou SSE real; aceita imagens) |
+| POST | `/v1/responses` | API key* | Codex/Responses API (texto + imagens) |
+| POST | `/v1/messages` | API key* | Anthropic Messages API (texto + imagens) |
 | POST | `/v1/images/generations` | API key* | text-to-image |
 | POST | `/v1/images/edits` | API key* | image-to-image (multipart/JSON) |
 | POST | `/v1/images/tasks` | API key* | fila assíncrona de imagem |

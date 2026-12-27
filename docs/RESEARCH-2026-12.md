@@ -1,0 +1,77 @@
+# Pesquisa — retomada do Muse Router (dezembro/2026)
+
+Pesquisa feita em 27/12/2026 no repositório, GitHub, projetos relacionados, notícias
+públicas e no comportamento atual do muse.ai. Sem credenciais ou dados internos.
+
+## 1. Estado do repositório e da produção
+
+- `impa365/museai-router` estava em `a835c8c` (v0.6.2, 13/12/2026), sem tags/releases.
+- 1 fork (`socialafranquiadigital/museai-router`, sem commits à frente) e 1 PR aberto
+  (#1, só documentação): orienta clientes agênticos a pedir resposta em texto puro,
+  porque o agente do muse.ai tende a criar apps no canvas da nuvem em vez de devolver
+  código. O router não expõe `tools`/`tool_calls` nativos.
+- `muserouter.impa365.com` (e `muserouter-teste.impa365.com`) servem a landing page
+  estática (HTTP 200), mas `/health`, `/v1/models` e `/admin` respondiam 404: só o
+  site estático estava publicado; a API (que rodava localmente em `127.0.0.1:8787`)
+  não estava atrás do Traefik.
+- O diretório `deploy/` foi tirado do Git em `d0671e6` (11/12) a pedido do dono e
+  continua no `.gitignore`.
+
+## 2. Projetos relacionados
+
+- **`czg86389-hub/muse2api`** (MIT, ~2,8 mil stars, ~716 forks): origem declarada da
+  lógica do Muse Router; é o projeto que mais acompanhou as mudanças do muse.ai.
+  Entregas relevantes depois do nosso último commit:
+  - v1.6.15 (13/12): renovação **One-Tap** nativa (`/api/auth/native/*`) para
+    `hatch_sess` (+30 dias) e `__Host-hatch_one_tap` (+90 dias); o `/api/session` só
+    renova `hatch_vml` (~48h). Também corrigiu streaming em múltiplas etapas (Stop
+    visível pode ficar até ~90s sem novos deltas) e o cartão de vídeo lazy
+    (`data-hatch-video-wrapper`).
+  - v1.6.17 (17/12): **Muse Video 2 / Muse Image 2** (lançados pela Meta em
+    16/12/2026): vídeo 4–30s, 6 proporções (`21:9`, `16:9`, `4:3`, `1:1`, `3:4`,
+    `9:16`), áudio sincronizado, nomes oficiais `muse-image-2.0` / `muse-video-2.0`,
+    tags `@Image1`/`@Video1`/`@Audio1`, `video_mode` (`edit`/`extend`).
+  - v1.6.18–1.6.20 (17–25/12): correções de robustez em vídeo (bolhas de status
+    antes do anexo, claim de "ficou pronto" com carência, cota 24h/7 dias, retries
+    de "Still sending", viewer de vídeo só no diálogo), limite inline de ~8 MiB
+    para imagens no composer (pré-compressão), viewer de imagem restrito ao diálogo
+    (evita devolver imagem de referência) e impressão de erro em vez de esperar o
+    timeout inteiro quando o viewer falha várias vezes.
+- **`bynne2602/muse2api`** (40 stars, fork mais simples/parado em outubro) e
+  **`felipevialcorrea-commits/muserouter`** (router Node inspirado no 9Router com
+  engine muse2api embutida, outubro): referências de integração, não são o Muse
+  Router da Impa.
+
+## 3. O que mudou no muse.ai
+
+- **13/12/2026**: o chat passou a renderizar vídeo como capa/cartão lazy
+  (`data-hatch-video-wrapper`); o `<video>` real só é montado quando o usuário abre
+  o player (`role=dialog`). Sem conexão MuseGate, o assistente pergunta se pode
+  usar o "canal interno" e espera resposta.
+- **16/12/2026**: Meta lançou **Muse Image 2** e **Muse Video 2** (notícias oficiais
+  e imprensa). No site, o agente roteia automaticamente; não há seletor de modelo.
+  Vídeo: clipes de **4–30s** (antes o limite prático era 60s), áudio sincronizado,
+  6 proporções, edição/continuação de um clipe de referência, referências por
+  `@Image1`/`@Video1`/`@Audio1`, até ~720p/24fps no fluxo web.
+- **Sessão**: `/api/session` responde 401 quando o `hatch_sess` está inválido;
+  com `__Host-hatch_one_tap` ainda válido dá para renovar silenciosamente pelo
+  One-Tap. O cofre antigo local (3 contas) estava todo com `/api/session` 401 em
+  27/12; o primeiro teste One-Tap recuperou uma sessão (status `assigned`,
+  `hatch_sess` até 26/01/2027), confirmando que o fluxo atual funciona.
+- **Produção**: o problema imediato não era só o frontend: o backend nunca estava
+  atrás do Traefik e o código v0.6.2 estava defasado em relação às mudanças de
+  13–16/12. O roteiro de correção foi: adaptar seletores/fluxos (vídeo lazy,
+  viewer, canal interno, quota/status, imagens 2.0, limite de 8 MiB, One-Tap),
+  expor a API sob o mesmo domínio do site e reimportar uma sessão fresca.
+
+## 4. Fontes
+
+- GitHub: `impa365/museai-router` (repo, PR/fork), `czg86389-hub/muse2api`
+  (commits, issues e PRs de 13–26/12/2026), `bynne2602/muse2api`,
+  `felipevialcorrea-commits/muserouter`.
+- Público: anúncios da Meta de 16/12/2026 sobre Muse Image 2 / Muse Video 2,
+  cobertura de imprensa e guias de uso do Muse (limite de 30s por clipe, 6
+  proporções, referências e edição).
+- Verificação direta: HTTP em `muse.ai` (`/` 200, `/api/session` 401 sem sessão) e
+  no site `muserouter.impa365.com` (landing 200; `/health`, `/v1/models`, `/admin`
+  404 antes da correção de produção).
