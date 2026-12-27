@@ -66,16 +66,21 @@ públicas e no comportamento atual do muse.ai. Sem credenciais ou dados internos
 
 ## 4. Status da retomada (27/12/2026)
 
-- v0.7.0 publicada em produção atrás do Traefik em `https://muserouter.impa365.com`
-  (e no preview `muserouter-teste.impa365.com`), mantendo a landing estática no
-  mesmo domínio. Verificado: `/health` 200 (`version: "0.7.0"`, `mode: "playwright"`,
-  `one_tap_renewal: true`, `video_max_seconds: 30`), `/v1/models` 200 com os 5
-  modelos, `/admin` 200, `/` 200 e `/accounts` 401 sem credencial.
-- `accounts: 0`: falta o dono reimportar uma sessão fresca do muse.ai pela extensão
-  v0.3.1 usando `https://muserouter.impa365.com` e a master key. Só depois disso os
-  testes reais de chat/imagem/vídeo (que consomem quota) podem ser feitos.
-- A adaptação de código está coberta por testes offline e E2E em modo mock; a
-  validação real com o muse.ai fica pendente da sessão reimportada.
+- v0.7.0 publicada em produção atrás do Traefik com **API em host dedicado**:
+  `https://muserouter-api.impa365.com` (`/health`, `/v1/*`, `/admin`, etc.).
+  O site `https://muserouter.impa365.com` ficou só com a landing estática:
+  `/` 200 e `/health`/`/v1/models` 404 de propósito. `MUSE_ROUTER_PUBLIC_BASE`
+  aponta para o domínio da API (URLs de mídia).
+- Verificado na API: `/health` 200 (`version: "0.7.0"`, `mode: "playwright"`,
+  `one_tap_renewal: true`, `video_max_seconds: 30`, `accounts: 2`),
+  `/v1/models` 200 com os 5 modelos, `/admin` 200 e `/accounts` 401 sem chave.
+- Sessão reimportada pelo dono (2 contas: `Muse 4e3163` e `Muse 5eb00a`).
+  Testes reais em produção: chat (`muse-spark`) → 200 “teste ok”;
+  imagem (`muse-image-2.0`) → 200, **1600×1600 webp**; mídia servida em
+  `https://muserouter-api.impa365.com/v1/media/<id>.webp` → 200.
+- Pendente: validação real de **vídeo** com a sessão/UI nova (e proxy por conta
+  se o servidor for bloqueado por região). A adaptação de código está coberta
+  por testes offline e E2E em modo mock.
 
 ## 5. Fontes
 

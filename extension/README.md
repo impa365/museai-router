@@ -44,7 +44,7 @@ No Chrome:
 
 1. Abra `https://muse.ai/` e faça login.
 2. Abra o popup da extensão.
-3. Confirme a URL `http://127.0.0.1:8787`.
+3. Confirme a URL `http://127.0.0.1:8787` (na produção Impa, use o domínio da **API**: `https://muserouter-api.impa365.com` e a master key — não o domínio da landing).
 4. Clique em **Testar** → deve ficar **online**.
 5. Clique em **Ler cookies**.
    - Deve listar `hatch_sess`, `hatch_gw`, `hatch_vml`, `hatch_native_auth_device`, `__Host-hatch_one_tap` (os que existirem), com validade.

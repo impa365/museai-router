@@ -17,7 +17,9 @@ API local no estilo OpenAI para o **muse.ai**, usando a sessão importada pela e
 >
 > **⚠️ ATENÇÃO:** projeto para usar **serviço pago de IA via sessão de navegador**. Não é uma API oficial. Use uma conta secundária e leia o aviso completo em [DISCLAIMER.md](DISCLAIMER.md).
 
-**Site do projeto:** [muserouter.impa365.com](https://muserouter.impa365.com) · [GitHub](https://github.com/impa365/museai-router) · [WhatsApp](https://chat.whatsapp.com/FZymmIeXUoMKAriCJzUBvD)
+**Site do projeto:** [muserouter.impa365.com](https://muserouter.impa365.com) · **API em produção:** [muserouter-api.impa365.com](https://muserouter-api.impa365.com) (`/v1`, `/admin`, `/health`) · [GitHub](https://github.com/impa365/museai-router) · [WhatsApp](https://chat.whatsapp.com/FZymmIeXUoMKAriCJzUBvD)
+
+> Em produção o site e a API ficam em hosts separados: a landing em `muserouter.impa365.com` é só estática (`/health` lá dá 404) e o router responde em `muserouter-api.impa365.com`.
 
 [![Grupo no WhatsApp](https://img.shields.io/badge/WhatsApp-Muse%20Router%20%7C%20IMPA%20365-25D366?logo=whatsapp&logoColor=white)](https://chat.whatsapp.com/FZymmIeXUoMKAriCJzUBvD)
 
@@ -304,15 +306,17 @@ O `status_detail` da tarefa mostra a etapa (`enviando prompt`, `aguardando víde
 
 O avatar do painel de status do muse.ai (`hatch-status-panel` / `avatar-layer`), o vídeo de boas-vindas e qualquer mídia antes da última mensagem do usuário são ignorados. O anexo do chat tem prioridade e, no player, o vídeo do diálogo vence o avatar.
 
-Validação real em 2026-12-12 (versão anterior, UI antiga): pedidos de 5s e 10s em 16:9 entregues em **1280×720, H.264/AAC**. A compatibilidade com o Muse Video 2 / Muse Image 2 (17–25/12/2026) foi adaptada a partir dos mesmos seletores e correções do muse2api upstream; os testes offline/mock cobrem os novos caminhos — a validação com conta real precisa ser refeita com uma sessão reimportada.
+Validação real em 2026-12-12 (versão anterior, UI antiga): pedidos de 5s e 10s em 16:9 entregues em **1280×720, H.264/AAC**. A compatibilidade com o Muse Video 2 / Muse Image 2 (17–25/12/2026) foi adaptada a partir dos mesmos seletores e correções do muse2api upstream; os testes offline/mock cobrem os novos caminhos. Em produção (27/12/2026) chat e imagem (`muse-image-2.0`, 1600×1600 webp) já foram validados com sessão real; o teste real de **vídeo** com a sessão/UI nova ainda está pendente.
 
 ### URL pública
 
-Por padrão as URLs de mídia apontam para `http://127.0.0.1:8787`. Se você expuser o router em outro endereço:
+Por padrão as URLs de mídia apontam para `http://127.0.0.1:8787`. Se você expuser o router em outro endereço (em produção na Impa, a API fica em `https://muserouter-api.impa365.com`, separada da landing `https://muserouter.impa365.com`):
 
 ```powershell
 $env:MUSE_ROUTER_PUBLIC_BASE="https://meu-router.exemplo.com"
 ```
+
+A extensão e o painel devem apontar para o domínio da **API** (não o do site).
 
 ### Várias contas
 
