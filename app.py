@@ -994,6 +994,8 @@ def _persist_result_cookies(account_id: str, result: dict[str, Any]) -> None:
 
 
 def _chunks(text: str, size: int = 24):
+    # Também divide textos curtos, sem remover espaços nem normalizar Unicode.
+    size = min(size, max(1, (len(text) + 1) // 2))
     for i in range(0, len(text), size):
         yield text[i:i + size]
 
@@ -1226,20 +1228,27 @@ def chat_completions(req: ChatRequest, request: Request, response: Response):
                     content_len = len(parsed.content or "")
                     tool_call_count = len(parsed.tool_calls)
                     for delta in tool_bridge.stream_deltas(parsed):
-                        yield _sse({
-                            "id": cid, "object": "chat.completion.chunk", "created": created,
-                            "model": req.model or model,
-                            "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
-                        })
+                        # Só o texto é fatiado; chamadas mantêm index/id/arguments.
+                        parts = (
+                            ({"content": part} for part in _chunks(delta["content"]))
+                            if "content" in delta else (delta,)
+                        )
+                        for part in parts:
+                            yield _sse({
+                                "id": cid, "object": "chat.completion.chunk", "created": created,
+                                "model": req.model or model,
+                                "choices": [{"index": 0, "delta": part, "finish_reason": None}],
+                            })
                 else:
                     for delta in client.stream(account, prompt, thread_url=thread_url):
                         buffered_len += len(delta)
                         content_len += len(delta)
-                        yield _sse({
-                            "id": cid, "object": "chat.completion.chunk", "created": created,
-                            "model": req.model or model,
-                            "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}],
-                        })
+                        for part in _chunks(delta):
+                            yield _sse({
+                                "id": cid, "object": "chat.completion.chunk", "created": created,
+                                "model": req.model or model,
+                                "choices": [{"index": 0, "delta": {"content": part}, "finish_reason": None}],
+                            })
                 result = getattr(client, "last_result", None) or {}
                 result_len = len(str(result.get("text") or ""))
                 _record_thread(
