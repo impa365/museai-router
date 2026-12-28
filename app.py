@@ -1197,13 +1197,14 @@ def chat_completions(req: ChatRequest, request: Request, response: Response):
             raise HTTPException(status_code=401, detail=str(e))
 
         def generate():
+            finish = "stop"
+            buffered_len = result_len = content_len = tool_call_count = 0
             try:
                 yield _sse({
                     "id": cid, "object": "chat.completion.chunk", "created": created,
-                    "model": model,
+                    "model": req.model or model,
                     "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
                 })
-                finish = "stop"
                 if tools.active:
                     # Com ferramentas, o texto é segurado: o envelope intermediário
                     # não pode vazar e vira delta.tool_calls só no final.
@@ -1211,28 +1212,36 @@ def chat_completions(req: ChatRequest, request: Request, response: Response):
                     last_ping = time.time()
                     for delta in client.stream(account, prompt, thread_url=thread_url):
                         buffered.append(delta)
+                        buffered_len += len(delta)
                         if time.time() - last_ping >= 5:
                             last_ping = time.time()
                             yield ": keep-alive\n\n"
                     result = getattr(client, "last_result", None) or {}
+                    result_text = str(result.get("text") or "")
+                    result_len = len(result_text)
                     parsed = tool_bridge.parse_response(
-                        "".join(buffered) or str(result.get("text") or ""), tools,
+                        result_text or "".join(buffered), tools,
                     )
                     finish = parsed.finish_reason
+                    content_len = len(parsed.content or "")
+                    tool_call_count = len(parsed.tool_calls)
                     for delta in tool_bridge.stream_deltas(parsed):
                         yield _sse({
                             "id": cid, "object": "chat.completion.chunk", "created": created,
-                            "model": model,
+                            "model": req.model or model,
                             "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
                         })
                 else:
                     for delta in client.stream(account, prompt, thread_url=thread_url):
+                        buffered_len += len(delta)
+                        content_len += len(delta)
                         yield _sse({
                             "id": cid, "object": "chat.completion.chunk", "created": created,
-                            "model": model,
+                            "model": req.model or model,
                             "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}],
                         })
                 result = getattr(client, "last_result", None) or {}
+                result_len = len(str(result.get("text") or ""))
                 _record_thread(
                     key_id, session, account["id"], result, turns, next_first,
                     user_count=next_count,
@@ -1240,13 +1249,24 @@ def chat_completions(req: ChatRequest, request: Request, response: Response):
                 _persist_result_cookies(account["id"], result)
                 vault.mark(account["id"], True, "")
                 vault.touch(account)
+                print(
+                    f"[muse-stream] finish_reason={finish} buffered_len={buffered_len} "
+                    f"result_len={result_len} content_len={content_len} "
+                    f"tool_calls={tool_call_count} error=none", flush=True,
+                )
                 yield _sse({
                     "id": cid, "object": "chat.completion.chunk", "created": created,
-                    "model": model,
+                    "model": req.model or model,
                     "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
                 })
                 yield "data: [DONE]\n\n"
             except Exception as e:  # noqa: BLE001
+                # Só o tipo do erro: não registrar prompts, resultados, cookies ou chaves.
+                print(
+                    f"[muse-stream] finish_reason=error buffered_len={buffered_len} "
+                    f"result_len={result_len} content_len={content_len} "
+                    f"tool_calls={tool_call_count} error={type(e).__name__}", flush=True,
+                )
                 vault.mark(account["id"], False, str(e)[:200])
                 yield _sse({"error": {"message": str(e), "type": "server_error", "code": 502}})
                 yield "data: [DONE]\n\n"
