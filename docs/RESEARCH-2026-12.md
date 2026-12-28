@@ -108,7 +108,43 @@ públicas e no comportamento atual do muse.ai. Sem credenciais ou dados internos
   0.7.0. O roteiro de validação real pós-deploy está em
   `deploy/RUNBOOK.md`/`deploy/test_tools_prod.py`.
 
-## 6. Fontes
+## 6. v0.9.0 — login remoto pelo painel (navegador efêmero)
+
+- **Problema:** o usuário precisava instalar a extensão, abrir o muse.ai em um
+  perfil próprio e importar cookies; conectar várias contas exigia várias
+  janelas/perfis no navegador local.
+- **Solução:** botão **Contas → Conectar pelo navegador**. O backend abre um
+  Chromium headless isolado só para o login (contexto descartável, TTL padrão
+  de 300s, uma sessão por vez), transmite a tela por **CDP screencast** em JPEG
+  via WebSocket do painel e repassa mouse/roda/teclado/texto colado. Ao
+  detectar `hatch_sess` fora das rotas de login, valida em `/api/session`,
+  mescla os cookies rotacionados, grava a conta no mesmo cofre Fernet da
+  extensão e encerra contexto, navegador e Playwright. O botão **Já entrei**
+  força a validação ignorando heurística de URL; se o CDP não entregar quadros,
+  há fallback por screenshots.
+- **Segurança:** rotas `/admin/login-browser/*` exigem sessão do painel + CSRF
+  (ou master key); WebSocket exige cookie de sessão e ticket aleatório emitido
+  no início; navegação restrita por allowlist (`muse.ai`, Meta, Google, Apple,
+  captcha; extras via `MUSE_ROUTER_LOGIN_EXTRA_DOMAINS`), downloads bloqueados,
+  `file://` bloqueado; pop-ups de OAuth acompanhados; só cookies de domínio
+  `muse.ai` entram no cofre; entradas e senhas não são logadas; auditoria grava
+  `login_browser_start/ok/failed/cancel/timeout`. O modal avisa que a senha
+  trafega pelo servidor e recomenda HTTPS; passkeys/chaves físicas ficam para a
+  extensão.
+- **Arquivos:** `remote_login.py` (novo), `app.py` (`VERSION = "0.9.0"`,
+  endpoints HTTP + WebSocket, shutdown encerra sessões), `admin.html/css/js`
+  (modal com tela ao vivo, mouse/teclado, colar texto, status/erro, reconexão),
+  `deploy/Dockerfile` copia `remote_login.py` (tag 0.9.0).
+- **Testes:** `tools/test_remote_login.py` sobe o app real em modo mock com
+  `tools/fake_login_runner.py` (navegador falso, `renew_session` falso):
+  autenticação/CSRF/ticket, rejeição de WebSocket inválido, quadro JPEG,
+  clamps de mouse, atalhos com `code` vs `insert_text`, fluxo completo até o
+  cofre (sem cookie de Facebook), limpeza do navegador, auditoria sem senha,
+  cancelamento, sessão única, além de smoke da UI no Chromium local
+  (Playwright). Suíte 0.8/0.7 e E2E mock continuam passando. Screencast real
+  em Chromium headless foi verificado à parte (4 quadros JPEG em ~1s).
+
+## 7. Fontes
 
 - GitHub: `impa365/museai-router` (repo, PR/fork), `czg86389-hub/muse2api`
   (commits, issues e PRs de 13–26/12/2026), `bynne2602/muse2api`,

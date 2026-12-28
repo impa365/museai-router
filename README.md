@@ -4,7 +4,7 @@
 
 # Muse Router
 
-API local no estilo OpenAI para o **muse.ai**, usando a sessão importada pela extensão **Muse Router Connector**.
+API local no estilo OpenAI para o **muse.ai**, usando a sessão importada pela extensão **Muse Router Connector** ou conectada diretamente pelo painel no navegador remoto (v0.9.0).
 
 > **Projeto independente, não afiliado ao muse.ai.** A automação usa a interface web e pode violar os Termos de Uso do serviço. Use por sua conta e risco, de preferência com uma conta secundária.
 
@@ -32,7 +32,7 @@ Cliente (OpenAI SDK/curl)  → POST /v1/chat/completions → muse.ai (Playwright
 
 ```text
 museai-router/
-  app.py, muse_client.py, vault.py, admin.html
+  app.py, muse_client.py, vault.py, remote_login.py, admin.html
   requirements.txt
   extension/        # extensão Chrome "Muse Router Connector"
   site/             # landing page estática (muserouter.impa365.com)
@@ -46,6 +46,7 @@ museai-router/
 | Parte | Estado |
 |---|---|
 | Receber cookies da extensão | ✅ pronto (v0.3.1 mostra `__Host-hatch_one_tap`) |
+| Conectar conta pelo navegador no painel (login remoto efêmero) | ✅ pronto (v0.9.0): Chromium isolado só no login, screencast JPEG via CDP, mouse/teclado, validação em `/api/session` e cofre |
 | Cofre criptografado (Fernet) | ✅ pronto |
 | Renovação de sessão via `/api/session` + One-Tap 30d/90d (sem navegador) | ✅ pronto (v0.7.0) |
 | `GET /health`, `GET /accounts` | ✅ pronto |
@@ -153,6 +154,52 @@ A extensão tem o campo **API key do router (opcional)**; use a mesma.
 curl http://127.0.0.1:8787/health
 curl http://127.0.0.1:8787/accounts
 ```
+
+### Conectar pelo navegador (v0.9.0)
+
+Não quer instalar a extensão nem abrir o muse.ai no seu navegador? O painel tem
+um navegador remoto efêmero:
+
+1. Abra **Painel → Contas → Conectar pelo navegador**.
+2. Dê um nome à conta (opcional) e clique em **Abrir navegador**.
+3. Entre na sua conta do muse.ai na tela transmitida, usando mouse e teclado.
+   Se aparecer captcha ou código, resolva ali mesmo; para colar uma senha do
+   gerenciador, use o campo **Colar senha ou código** e clique em **Inserir**.
+4. O router detecta a sessão, valida em `/api/session`, grava os cookies
+   criptografados no mesmo cofre e fecha o navegador sozinho. Se a detecção
+   automática demorar, clique em **Já entrei**.
+5. Depois disso a conta funciona em `/v1/*` como qualquer outra, com o mesmo
+   Playwright headless de uso diário — a tela de login não aparece mais.
+
+Dá para conectar várias contas assim, uma por vez, sem abrir dezenas de perfis
+no navegador local. A extensão **Muse Router Connector** continua igual, e você
+pode escolher o método que preferir para cada conta.
+
+**Segurança e limites do login remoto:**
+
+- O navegador do login é um Chromium headless isolado, criado só para aquela
+  sessão (vive no máximo 5 minutos) e destruído ao concluir, cancelar, expirar
+  ou desligar o router. Apenas uma sessão de login ativa por vez.
+- A tela chega ao painel como quadros JPEG via **CDP screencast** (WebSocket);
+  se o CDP não entregar quadros, há captura por screenshot como reserva.
+- Só aceita navegação em domínios permitidos: `muse.ai`, provedores de login
+  (Meta, Google, Apple) e captcha (reCAPTCHA/hCaptcha/Turnstile); `file://` e
+  downloads são bloqueados. Pop-ups de OAuth são acompanhados automaticamente.
+  Extras podem ser liberados por `MUSE_ROUTER_LOGIN_EXTRA_DOMAINS` (lista
+  separada por vírgula, em minúsculas).
+- Do cofre só entram cookies de `muse.ai`; cookies de terceiros (ex.: Facebook)
+  são descartados. Teclas, senha e texto colado não são registrados em log.
+- Ajustes opcionais: `MUSE_ROUTER_LOGIN_TTL_SECONDS` (padrão 300),
+  `MUSE_ROUTER_LOGIN_WIDTH`/`MUSE_ROUTER_LOGIN_HEIGHT` (padrão 1280×800),
+  `MUSE_ROUTER_LOGIN_URL` (padrão `https://muse.ai/`) e
+  `MUSE_ROUTER_LOGIN_ALLOW_HTTP=1` (somente para testes locais).
+- A senha digitada trafega pelo seu servidor enquanto a janela está aberta.
+  Use somente em instância confiável, de preferência com HTTPS.
+- **Passkeys/WebAuthn e chaves físicas** podem não funcionar no navegador
+  headless; nesse caso use a extensão. Captchas e 2FA por código funcionam
+  porque aparecem na tela transmitida.
+- O modal do login é operado por mouse e teclado em desktop; o uso normal do
+  router depois do login continua sem interface gráfica.
 
 ---
 
@@ -423,7 +470,8 @@ A extensão e o painel devem apontar para o domínio da **API** (não o do site)
 
 ### Várias contas
 
-Importe cada conta pela extensão (em janelas/perfis diferentes). O router:
+Conecte cada conta pelo navegador do painel (**Contas → Conectar pelo navegador**)
+ou importe pela extensão (em janelas/perfis diferentes). O router:
 
 - escolhe a conta usada há mais tempo (LRU);
 - mantém uma página quente por conta (até 3 contextos);
@@ -596,6 +644,7 @@ Com `stream: true`, o router lê o DOM a cada ~120ms e envia os deltas conforme 
 - `/v1/*` exige API key quando ela está ativada. Gere/rotacione em **Painel → Segurança** (master) ou **Painel → API keys** (por conta/modelo). A chave bruta só aparece na criação; o disco guarda o hash.
 - Keys comuns têm escopo estrito: se a conta permitida falha, a requisição retorna erro e **não vaza** para outra conta. Elas também não acessam `/admin/*` nem importam cookies.
 - Importar cookies (`/connect/muse/cookie`) exige **master key** ou sessão do painel.
+- Login remoto (`/admin/login-browser/*`): as rotas HTTP exigem sessão do painel (com CSRF) ou master key; o WebSocket exige cookie de sessão **e** ticket aleatório emitido no início da sessão. O navegador do login aceita só domínios permitidos, bloqueia downloads, não persiste perfil (contexto descartável) e é encerrado ao concluir/cancelar/expirar (TTL padrão de 5 minutos). Só cookies `.muse.ai` são gravados; entradas de mouse/teclado e textos colados nunca são registrados; a auditoria grava apenas início, conclusão, falha, timeout e cancelamento (`login_browser_*`).
 - Senha do painel em `data/admin_password.txt` (ou `MUSE_ROUTER_ADMIN_PASSWORD`). Segredo das sessões em `data/.admin_secret`.
 - Auditoria de login, renovação, proxy, API key e exclusões em `data/audit.log`.
 - O cofre fica em `data/vault.json`, criptografado com Fernet; a chave em `data/.key` (ou `MUSE_ROUTER_KEY`). **Nunca versione** `data/`.
@@ -621,6 +670,16 @@ Com `stream: true`, o router lê o DOM a cada ~120ms e envia os deltas conforme 
 
 O endpoint `POST /accounts/{id}/probe` salva screenshot/HTML da página para depuração.
 
+O login remoto (v0.9.0) é um caminho separado do worker de geração: sobe um
+Chromium headless próprio para a sessão de login, transmite a tela por CDP
+screencast em JPEG (~10–15 fps) pelo WebSocket do painel e repassa mouse,
+roda, teclado e texto colado para a página. Ao detectar `hatch_sess` fora das
+rotas de login, valida em `/api/session`, mescla cookies e salva a conta no
+cofre; em seguida o contexto, o navegador e o Playwright são encerrados. Pop-ups
+de OAuth (ex.: login Google/Meta) viram a página ativa do screencast e a página
+anterior é retomada se o pop-up fechar. O teste `tools/test_remote_login.py`
+cobre isso com um navegador falso + smoke real do painel no Chromium local.
+
 ### Testes
 
 ```bash
@@ -629,6 +688,7 @@ python tools/test_v070.py              # prompts Muse Image/Video 2, refs, One-T
 python tools/test_tools_v080.py        # tool calling: schemas, tool_choice, validação, reparos, JSON Schema, mock
 python tools/test_mock_e2e.py          # E2E mock: tools/JSON nos 3 formatos (stream incluso) + rotas antigas
 python tools/test_media_detection.py   # detector de vídeo/capa/viewer em DOM de mentira (Playwright)
+python tools/test_remote_login.py      # v0.9.0: login remoto (WebSocket, screencast, cofre, auditoria, UI)
 ```
 
 `tools/test_mock_e2e.py` sobe um uvicorn local em `MUSE_ROUTER_DATA_DIR` temporário e cobre
@@ -664,6 +724,11 @@ além de imagens/vídeos e rotas antigas. O servidor de teste usa `MUSE_ROUTER_D
 | POST | `/admin/keys/{id}/rotate` | sessão/API key | rotaciona a chave |
 | DELETE | `/admin/keys/{id}` | sessão/API key | remove a key |
 | GET | `/admin/audit` | sessão/API key | últimos eventos |
+| GET | `/admin/login-browser/sessions` | sessão/API key | sessões de login remoto ativas/recentes |
+| POST | `/admin/login-browser/start` | sessão/API key | abre navegador efêmero e devolve ticket do WebSocket |
+| POST | `/admin/login-browser/{id}/complete` | sessão/API key | valida e salva a sessão manualmente (“Já entrei”) |
+| POST | `/admin/login-browser/{id}/cancel` | sessão/API key | encerra o navegador de login |
+| WS | `/admin/login-browser/{id}/ws?ticket=...` | sessão + ticket | quadros JPEG + eventos JSON; recebe mouse/teclado/texto |
 | GET | `/donate` | não | página de doação PIX |
 | GET | `/donate/info` | não | BR Code PIX (copia e cola) |
 | GET | `/donate/qr.svg` | não | QR Code em SVG |

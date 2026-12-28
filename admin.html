@@ -151,8 +151,9 @@
               <p class="muted small">Cada conta tem sessão e proxy isolados.</p>
             </div>
             <div class="row">
+              <button id="connectBrowser" class="btn primary">Conectar pelo navegador</button>
               <button id="renewAll" class="btn ghost">Renovar todas</button>
-              <button class="btn primary" data-goto="keys">Criar API key</button>
+              <button class="btn ghost" data-goto="keys">Criar API key</button>
             </div>
           </div>
           <div id="accountsList" class="account-grid"></div>
@@ -304,6 +305,56 @@
         <button id="copyRawKey" class="btn ghost small">Copiar</button>
       </div>
       <p class="hint" id="rawKeyHint"></p>
+    </div>
+  </div>
+
+  <div id="loginModal" class="modal hidden">
+    <div class="modal-card login-modal-card">
+      <div class="panel-head">
+        <div>
+          <h3>Conectar conta pelo navegador</h3>
+          <p class="muted small">O navegador roda isolado no servidor apenas durante o login. Depois a conta é usada normalmente, sem tela.</p>
+        </div>
+        <button id="loginClose" class="btn ghost small" type="button">Fechar</button>
+      </div>
+
+      <div id="loginSetup" class="login-setup">
+        <label for="loginLabel">Nome da conta <span class="muted small">(opcional)</span></label>
+        <input id="loginLabel" type="text" maxlength="120" placeholder="Ex.: Conta principal" autocomplete="off">
+        <ul class="login-steps">
+          <li>Entre na conta do muse.ai na tela que vai abrir.</li>
+          <li>Resolva código de verificação ou captcha, se aparecer.</li>
+          <li>Ao detectar a sessão, a conta é salva criptografada e o navegador fecha sozinho.</li>
+        </ul>
+        <p class="hint">A extensão Muse Router Connector continua funcionando como alternativa. Para passkeys ou chaves físicas, prefira a extensão.</p>
+        <div class="row end">
+          <button id="loginStart" class="btn primary" type="button">Abrir navegador</button>
+        </div>
+      </div>
+
+      <div id="loginStage" class="login-stage hidden">
+        <div class="login-bar">
+          <span class="pill warn tiny" id="loginStatus">abrindo…</span>
+          <span class="login-url" id="loginUrl">—</span>
+        </div>
+        <div id="loginViewport" class="login-viewport" tabindex="0" aria-label="Navegador remoto do login">
+          <img id="loginFrame" alt="" draggable="false">
+          <div id="loginOverlay" class="login-overlay">
+            <span id="loginOverlayText">Abrindo navegador seguro…</span>
+          </div>
+        </div>
+        <div class="login-paste">
+          <input id="loginPaste" type="password" placeholder="Colar senha ou código aqui para inserir na tela" autocomplete="off">
+          <button id="loginPasteBtn" class="btn ghost small" type="button">Inserir</button>
+        </div>
+        <div class="login-foot">
+          <p class="hint">Clique na tela para digitar e use o mouse normalmente. A senha digitada trafega pelo seu servidor; use somente em instância confiável com HTTPS.</p>
+          <div class="row">
+            <button id="loginComplete" class="btn ghost" type="button">Já entrei</button>
+            <button id="loginCancel" class="btn danger" type="button">Cancelar</button>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
 

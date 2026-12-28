@@ -27,7 +27,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
@@ -62,9 +62,10 @@ from tooling import (
     make_tool_spec,
     spec_is_active,
 )
+from remote_login import RemoteLoginManager
 from vault import CookieVault
 
-VERSION = "0.8.1"
+VERSION = "0.9.0"
 MODE = os.environ.get("MUSE_ROUTER_MODE", "mock").strip().lower()
 KEEPALIVE_INTERVAL = int(os.environ.get("MUSE_ROUTER_KEEPALIVE_SECONDS", "900"))
 # Muse Video 2 (dez/2026): clipes de 4–30s com áudio sincronizado. Acima de 30s
@@ -180,6 +181,9 @@ def _audit(action: str, detail: str = "") -> None:
             }, ensure_ascii=False) + "\n")
     except OSError:
         pass
+
+
+LOGIN_MANAGER = RemoteLoginManager(vault, audit=_audit)
 
 
 def _is_https(request: Request) -> bool:
@@ -3244,6 +3248,128 @@ def admin_api_key(body: ApiKeyAction):
     raise HTTPException(status_code=400, detail="acao_invalida")
 
 
+class LoginBrowserStart(BaseModel):
+    label: str = ""
+
+
+@app.get("/admin/login-browser/sessions", dependencies=[Depends(require_admin_or_key)])
+def login_browser_sessions() -> dict[str, Any]:
+    return {"ok": True, "sessions": LOGIN_MANAGER.list_public()}
+
+
+@app.post("/admin/login-browser/start", dependencies=[Depends(require_admin_or_key)])
+async def login_browser_start(body: LoginBrowserStart | None = None) -> dict[str, Any]:
+    label = body.label if body else ""
+    try:
+        session = await LOGIN_MANAGER.start(label)
+    except RuntimeError as exc:
+        _audit("login_browser_failed", str(exc)[:200])
+        raise HTTPException(status_code=503, detail=str(exc) or "navegador_indisponivel")
+    _audit("login_browser_start", session.label[:80] or session.id)
+    return {
+        "ok": True,
+        "session": session.public(),
+        "ticket": session.ticket,
+        "ws_path": f"/admin/login-browser/{session.id}/ws",
+    }
+
+
+@app.post("/admin/login-browser/{session_id}/complete", dependencies=[Depends(require_admin_or_key)])
+async def login_browser_complete(session_id: str) -> dict[str, Any]:
+    session = await LOGIN_MANAGER.complete_now(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="sessao_inexistente")
+    return {"ok": True, "session": session.public()}
+
+
+@app.post("/admin/login-browser/{session_id}/cancel", dependencies=[Depends(require_admin_or_key)])
+async def login_browser_cancel(session_id: str) -> dict[str, Any]:
+    if not await LOGIN_MANAGER.cancel(session_id):
+        raise HTTPException(status_code=404, detail="sessao_inexistente")
+    return {"ok": True}
+
+
+@app.websocket("/admin/login-browser/{session_id}/ws")
+async def login_browser_ws(websocket: WebSocket, session_id: str, ticket: str = "") -> None:
+    if not _verify_session(websocket.cookies.get(SESSION_COOKIE)):
+        await websocket.close(code=4401)
+        return
+    session = LOGIN_MANAGER.get(session_id)
+    if session is None or not ticket or not hmac.compare_digest(ticket, session.ticket):
+        await websocket.close(code=4403)
+        return
+    await websocket.accept()
+    queue = session.subscribe()
+
+    async def sender() -> None:
+        while True:
+            kind, payload = await queue.get()
+            if kind == "frame":
+                await websocket.send_bytes(payload)
+            elif kind == "json":
+                await websocket.send_json(payload)
+            else:
+                await websocket.send_json({
+                    "type": "closed",
+                    "status": session.status,
+                    "error": session.error,
+                    "account": session.account if session.status == "connected" else None,
+                })
+                return
+
+    async def receiver() -> None:
+        while True:
+            raw = await websocket.receive()
+            if raw.get("type") == "websocket.disconnect":
+                return
+            text = raw.get("text")
+            if not text or len(text) > 65536:
+                continue
+            try:
+                message = json.loads(text)
+            except ValueError:
+                continue
+            if isinstance(message, dict):
+                await LOGIN_MANAGER.handle_input(session_id, message)
+
+    try:
+        hello = session.public()
+        await websocket.send_json({"type": "hello", "session": hello})
+        if session.last_frame:
+            await websocket.send_bytes(session.last_frame)
+        if session.status in ("connected", "failed", "expired", "cancelled"):
+            await websocket.send_json({
+                "type": "closed",
+                "status": session.status,
+                "error": session.error,
+                "account": session.account if session.status == "connected" else None,
+            })
+            return
+        send_task = asyncio.create_task(sender())
+        recv_task = asyncio.create_task(receiver())
+        done, pending = await asyncio.wait(
+            {send_task, recv_task}, return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in pending:
+            task.cancel()
+        for task in done:
+            if not task.cancelled():
+                try:
+                    task.exception()
+                except Exception:  # noqa: BLE001
+                    pass
+    except WebSocketDisconnect:
+        pass
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        session.unsubscribe(queue)
+        try:
+            await websocket.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 @app.get("/admin/audit", dependencies=[Depends(require_admin_or_key)])
 def admin_audit() -> dict[str, Any]:
     lines: list[str] = []
@@ -3475,7 +3601,11 @@ async def _startup() -> None:
 
 
 @app.on_event("shutdown")
-def _shutdown() -> None:
+async def _shutdown() -> None:
+    try:
+        await LOGIN_MANAGER.stop()
+    except Exception:  # noqa: BLE001
+        pass
     try:
         client.close()
     except Exception:  # noqa: BLE001

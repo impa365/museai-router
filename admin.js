@@ -14,6 +14,23 @@ const state = {
   audit: [],
 };
 
+const remoteLogin = {
+  ws: null,
+  session: null,
+  ticket: '',
+  wsPath: '',
+  active: false,
+  starting: false,
+  finished: false,
+  frameUrl: '',
+  reconnectTimer: null,
+  reconnectCount: 0,
+  moveTimer: null,
+  movePoint: null,
+  mouseDown: false,
+  focusedFrame: false,
+};
+
 const TITLES = {
   dashboard: ['Visão geral', 'Sua API OpenAI para o muse.ai.'],
   accounts: ['Contas', 'Sessões, quotas e proxies isolados.'],
@@ -275,10 +292,10 @@ function render() {
 
   $('#dashboardAccounts').innerHTML = accounts.length
     ? accounts.slice(0, 3).map((a) => accountCard(a, true)).join('')
-    : `<div class="muted small">Nenhuma conta. Importe pela extensão Muse Router Connector.</div>`;
+    : `<div class="muted small">Nenhuma conta. Use “Conectar pelo navegador” ou importe pela extensão Muse Router Connector.</div>`;
   $('#accountsList').innerHTML = accounts.length
     ? accounts.map((a) => accountCard(a)).join('')
-    : `<div class="muted small">Nenhuma conta. Importe pela extensão Muse Router Connector.</div>`;
+    : `<div class="muted small">Nenhuma conta. Use “Conectar pelo navegador” ou importe pela extensão Muse Router Connector.</div>`;
   renderKeys();
   $('#recentTasks').innerHTML = tasks.length
     ? tasks.slice(0, 5).map(taskRow).join('')
@@ -515,6 +532,442 @@ async function handleKeyAction(action, id) {
   }
 }
 
+/* ---------------- Login remoto (navegador efêmero) ---------------- */
+function setLoginStatus(text, cls) {
+  const pill = $('#loginStatus');
+  pill.textContent = text;
+  pill.className = 'pill tiny ' + (cls || 'warn');
+}
+
+function showLoginOverlay(text, cls) {
+  $('#loginOverlayText').textContent = text || '';
+  $('#loginOverlay').className = 'login-overlay' + (cls ? ' ' + cls : '');
+  $('#loginOverlay').classList.remove('hidden');
+}
+
+function resetLoginUi() {
+  $('#loginSetup').classList.remove('hidden');
+  $('#loginStage').classList.add('hidden');
+  $('#loginStart').disabled = false;
+  $('#loginStart').textContent = 'Abrir navegador';
+  $('#loginLabel').value = '';
+  $('#loginFrame').removeAttribute('src');
+  $('#loginPaste').value = '';
+  $('#loginComplete').disabled = false;
+  $('#loginCancel').textContent = 'Cancelar';
+  $('#loginUrl').textContent = '—';
+  $('#loginUrl').removeAttribute('title');
+  $('#loginOverlay').className = 'login-overlay';
+  $('#loginOverlayText').textContent = 'Abrindo navegador seguro…';
+  setLoginStatus('abrindo…', 'warn');
+}
+
+function openLoginModal() {
+  resetLoginUi();
+  $('#loginModal').classList.remove('hidden');
+  setTimeout(() => $('#loginLabel').focus(), 50);
+}
+
+function loginSend(payload) {
+  const ws = remoteLogin.ws;
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(payload));
+  }
+}
+
+function loginPoint(event) {
+  const img = $('#loginFrame');
+  const rect = img.getBoundingClientRect();
+  const nw = img.naturalWidth || (remoteLogin.session && remoteLogin.session.width) || 1280;
+  const nh = img.naturalHeight || (remoteLogin.session && remoteLogin.session.height) || 800;
+  const scale = Math.min(rect.width / nw, rect.height / nh) || 1;
+  const dw = nw * scale;
+  const dh = nh * scale;
+  const ox = rect.left + (rect.width - dw) / 2;
+  const oy = rect.top + (rect.height - dh) / 2;
+  const x = (event.clientX - ox) / scale;
+  const y = (event.clientY - oy) / scale;
+  return {
+    x: Math.max(0, Math.min(nw - 1, x)),
+    y: Math.max(0, Math.min(nh - 1, y)),
+  };
+}
+
+function mouseButton(button) {
+  if (button === 1) return 'middle';
+  if (button === 2) return 'right';
+  return 'left';
+}
+
+function finishLoginSuccess(account) {
+  if (remoteLogin.finished && remoteLogin.success) return;
+  remoteLogin.finished = true;
+  remoteLogin.success = true;
+  const label = account && account.label ? ': ' + account.label : '';
+  setLoginStatus('conectada', 'ok');
+  showLoginOverlay('Conta conectada' + label + '. Salvando…', 'ok');
+  toast('Conta conectada' + label);
+  setTimeout(async () => {
+    stopLoginFlow(false);
+    $('#loginModal').classList.add('hidden');
+    try { await load(); } catch (e) { /* recarrega no próximo ciclo */ }
+  }, 650);
+}
+
+function finishLoginFailure(message) {
+  if (remoteLogin.finished) return;
+  remoteLogin.finished = true;
+  remoteLogin.success = false;
+  setLoginStatus('falhou', 'err');
+  showLoginOverlay(message || 'Não consegui concluir o login. Feche e tente novamente.', 'bad');
+  $('#loginComplete').disabled = true;
+  $('#loginCancel').textContent = 'Fechar';
+}
+
+function handleLoginEvent(event) {
+  if (!event || typeof event !== 'object') return;
+  if (event.type === 'hello' && event.session) {
+    const info = event.session;
+    remoteLogin.session = Object.assign({}, remoteLogin.session || {}, info);
+    if (info.url) {
+      $('#loginUrl').textContent = info.url;
+      $('#loginUrl').title = (info.title ? info.title + ' — ' : '') + info.url;
+    }
+    if (info.status === 'waiting' && !remoteLogin.finished) {
+      setLoginStatus('ao vivo', 'ok');
+    } else if (info.status === 'connected') {
+      finishLoginSuccess(info.account);
+    }
+    return;
+  }
+  if (event.type === 'status') {
+    if (event.status === 'waiting') {
+      setLoginStatus('ao vivo', 'ok');
+      if (event.url) {
+        $('#loginUrl').textContent = event.url;
+        $('#loginUrl').title = (event.title ? event.title + ' — ' : '') + event.url;
+      }
+      if (event.notice) toast(event.notice);
+    }
+    return;
+  }
+  if (event.type === 'connected') {
+    finishLoginSuccess(event.account);
+    return;
+  }
+  if (event.type === 'failed') {
+    finishLoginFailure(event.message || 'Falha ao abrir o navegador de login.');
+    return;
+  }
+  if (event.type === 'expired') {
+    finishLoginFailure(event.message || 'Tempo para concluir o login esgotado.');
+    return;
+  }
+  if (event.type === 'cancelled') {
+    finishLoginFailure(event.message || 'Login cancelado.');
+    return;
+  }
+  if (event.type === 'closed') {
+    if (event.status === 'connected') {
+      finishLoginSuccess(event.account);
+    } else if (event.status === 'failed' || event.status === 'expired' || event.status === 'cancelled') {
+      finishLoginFailure(event.error || 'Sessão de login encerrada.');
+    }
+  }
+}
+
+function handleLoginFrame(data) {
+  const blob = data instanceof Blob ? data : new Blob([data], { type: 'image/jpeg' });
+  const url = URL.createObjectURL(blob);
+  const img = $('#loginFrame');
+  const old = remoteLogin.frameUrl;
+  remoteLogin.frameUrl = url;
+  img.src = url;
+  if (old) setTimeout(() => URL.revokeObjectURL(old), 1200);
+  if (!remoteLogin.finished) {
+    $('#loginOverlay').classList.add('hidden');
+    if (remoteLogin.active && !remoteLogin.success) setLoginStatus('ao vivo', 'ok');
+  }
+  if (!remoteLogin.focusedFrame) {
+    remoteLogin.focusedFrame = true;
+    setTimeout(() => $('#loginViewport').focus({ preventScroll: true }), 30);
+  }
+}
+
+function scheduleLoginReconnect() {
+  if (!remoteLogin.active || remoteLogin.finished || remoteLogin.reconnectTimer) return;
+  remoteLogin.reconnectTimer = setTimeout(() => {
+    remoteLogin.reconnectTimer = null;
+    if (remoteLogin.active && !remoteLogin.finished) connectLoginSocket();
+  }, 700);
+}
+
+function connectLoginSocket() {
+  if (!remoteLogin.active) return;
+  const target = new URL(remoteLogin.wsPath, window.location.href);
+  target.protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  target.search = '?ticket=' + encodeURIComponent(remoteLogin.ticket);
+  let opened = false;
+  let ws;
+  try {
+    ws = new WebSocket(target.href);
+  } catch (e) {
+    remoteLogin.reconnectCount += 1;
+    if (remoteLogin.reconnectCount >= 3) finishLoginFailure('Não consegui abrir a conexão com o navegador.');
+    else scheduleLoginReconnect();
+    return;
+  }
+  ws.binaryType = 'arraybuffer';
+  remoteLogin.ws = ws;
+  ws.onopen = () => {
+    opened = true;
+    remoteLogin.reconnectCount = 0;
+  };
+  ws.onmessage = (event) => {
+    if (remoteLogin.ws !== ws) return;
+    if (typeof event.data === 'string') {
+      try { handleLoginEvent(JSON.parse(event.data)); } catch (e) { /* ignora */ }
+    } else if (event.data) {
+      handleLoginFrame(event.data);
+    }
+  };
+  ws.onclose = () => {
+    if (remoteLogin.ws === ws) remoteLogin.ws = null;
+    if (!remoteLogin.active || remoteLogin.finished) return;
+    if (!opened) remoteLogin.reconnectCount += 1;
+    if (remoteLogin.reconnectCount >= 3) {
+      finishLoginFailure('Conexão com o navegador perdida. Feche e tente novamente.');
+      return;
+    }
+    setLoginStatus('reconectando…', 'warn');
+    scheduleLoginReconnect();
+  };
+  ws.onerror = () => { /* o onclose decide reconectar */ };
+}
+
+function stopLoginFlow(cancelRemote) {
+  remoteLogin.active = false;
+  if (remoteLogin.reconnectTimer) {
+    clearTimeout(remoteLogin.reconnectTimer);
+    remoteLogin.reconnectTimer = null;
+  }
+  if (remoteLogin.moveTimer) {
+    clearTimeout(remoteLogin.moveTimer);
+    remoteLogin.moveTimer = null;
+  }
+  const ws = remoteLogin.ws;
+  remoteLogin.ws = null;
+  if (ws) {
+    try { ws.close(); } catch (e) { /* ignora */ }
+  }
+  if (remoteLogin.frameUrl) {
+    URL.revokeObjectURL(remoteLogin.frameUrl);
+    remoteLogin.frameUrl = '';
+  }
+  const session = remoteLogin.session;
+  if (cancelRemote && session && session.id && remoteLogin.ticket) {
+    api('/admin/login-browser/' + encodeURIComponent(session.id) + '/cancel', { method: 'POST' })
+      .catch(() => {});
+  }
+  remoteLogin.session = null;
+  remoteLogin.ticket = '';
+  remoteLogin.wsPath = '';
+  remoteLogin.starting = false;
+  remoteLogin.finished = false;
+  remoteLogin.success = false;
+  remoteLogin.mouseDown = false;
+  remoteLogin.movePoint = null;
+  remoteLogin.focusedFrame = false;
+  remoteLogin.reconnectCount = 0;
+}
+
+function closeLoginModal(cancelRemote = false) {
+  const active = remoteLogin.active;
+  stopLoginFlow(cancelRemote || active);
+  $('#loginModal').classList.add('hidden');
+}
+
+async function startBrowserLogin() {
+  if (remoteLogin.starting) return;
+  remoteLogin.starting = true;
+  $('#loginStart').disabled = true;
+  $('#loginStart').textContent = 'Abrindo…';
+  try {
+    const label = $('#loginLabel').value.trim();
+    const result = await api('/admin/login-browser/start', {
+      method: 'POST',
+      body: JSON.stringify({ label }),
+    });
+    remoteLogin.session = result.session || {};
+    remoteLogin.ticket = result.ticket || '';
+    remoteLogin.wsPath = result.ws_path || '';
+    remoteLogin.active = true;
+    remoteLogin.finished = false;
+    remoteLogin.success = false;
+    remoteLogin.reconnectCount = 0;
+    remoteLogin.focusedFrame = false;
+    $('#loginSetup').classList.add('hidden');
+    $('#loginStage').classList.remove('hidden');
+    $('#loginStart').disabled = false;
+    $('#loginStart').textContent = 'Abrir navegador';
+    $('#loginCancel').textContent = 'Cancelar';
+    $('#loginComplete').disabled = false;
+    showLoginOverlay('Abrindo navegador seguro…', '');
+    setLoginStatus('abrindo…', 'warn');
+    $('#loginUrl').textContent = remoteLogin.session.url || '—';
+    remoteLogin.starting = false;
+    connectLoginSocket();
+  } catch (error) {
+    remoteLogin.starting = false;
+    $('#loginStart').disabled = false;
+    $('#loginStart').textContent = 'Abrir navegador';
+    toast(error.message || 'Não consegui abrir o navegador.', true);
+  }
+}
+
+async function completeBrowserLogin() {
+  const session = remoteLogin.session;
+  if (!remoteLogin.active || !session || !session.id || remoteLogin.finished) return;
+  $('#loginComplete').disabled = true;
+  try {
+    const result = await api('/admin/login-browser/' + encodeURIComponent(session.id) + '/complete', {
+      method: 'POST',
+    });
+    remoteLogin.session = Object.assign({}, remoteLogin.session, result.session || {});
+    if (remoteLogin.session.status === 'connected') {
+      finishLoginSuccess(remoteLogin.session.account);
+      return;
+    }
+    const detail = remoteLogin.session.validation_error || remoteLogin.session.error || '';
+    toast('Ainda não detectei a sessão. Termine o login na tela.' + (detail ? ' (' + detail + ')' : ''), true);
+    $('#loginComplete').disabled = false;
+  } catch (error) {
+    $('#loginComplete').disabled = false;
+    toast(error.message || 'Não consegui validar a sessão.', true);
+  }
+}
+
+function insertLoginText() {
+  const input = $('#loginPaste');
+  const text = input.value;
+  if (!text) return;
+  loginSend({ type: 'text', text });
+  input.value = '';
+  $('#loginViewport').focus({ preventScroll: true });
+}
+
+function bindLoginControls() {
+  const viewport = $('#loginViewport');
+  const img = $('#loginFrame');
+
+  $('#connectBrowser').addEventListener('click', openLoginModal);
+  $('#loginStart').addEventListener('click', startBrowserLogin);
+  $('#loginLabel').addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') startBrowserLogin();
+  });
+  $('#loginClose').addEventListener('click', () => closeLoginModal(true));
+  $('#loginCancel').addEventListener('click', () => closeLoginModal(true));
+  $('#loginComplete').addEventListener('click', completeBrowserLogin);
+  $('#loginPasteBtn').addEventListener('click', insertLoginText);
+  $('#loginPaste').addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      insertLoginText();
+    }
+  });
+
+  const move = (event) => {
+    const point = loginPoint(event);
+    remoteLogin.movePoint = point;
+    if (remoteLogin.moveTimer) return;
+    remoteLogin.moveTimer = setTimeout(() => {
+      remoteLogin.moveTimer = null;
+      if (remoteLogin.movePoint) {
+        loginSend({ type: 'mouse', event: 'move', x: remoteLogin.movePoint.x, y: remoteLogin.movePoint.y });
+      }
+    }, 35);
+  };
+  viewport.addEventListener('mousemove', move);
+  viewport.addEventListener('mousedown', (event) => {
+    event.preventDefault();
+    viewport.focus({ preventScroll: true });
+    if (!remoteLogin.active) return;
+    const point = loginPoint(event);
+    remoteLogin.mouseDown = true;
+    loginSend({
+      type: 'mouse',
+      event: 'down',
+      x: point.x,
+      y: point.y,
+      button: mouseButton(event.button),
+      clickCount: Math.max(1, Math.min(3, event.detail || 1)),
+    });
+  });
+  window.addEventListener('mouseup', (event) => {
+    if (!remoteLogin.mouseDown || !remoteLogin.active) return;
+    remoteLogin.mouseDown = false;
+    const point = loginPoint(event);
+    loginSend({
+      type: 'mouse',
+      event: 'up',
+      x: point.x,
+      y: point.y,
+      button: mouseButton(event.button),
+      clickCount: Math.max(1, Math.min(3, event.detail || 1)),
+    });
+  });
+  viewport.addEventListener('mouseleave', () => {
+    if (!remoteLogin.mouseDown || !remoteLogin.active || !remoteLogin.movePoint) return;
+    remoteLogin.mouseDown = false;
+    loginSend({
+      type: 'mouse',
+      event: 'up',
+      x: remoteLogin.movePoint.x,
+      y: remoteLogin.movePoint.y,
+      button: 'left',
+    });
+  });
+  viewport.addEventListener('contextmenu', (event) => event.preventDefault());
+  viewport.addEventListener('wheel', (event) => {
+    event.preventDefault();
+    if (!remoteLogin.active) return;
+    const point = loginPoint(event);
+    loginSend({
+      type: 'mouse',
+      event: 'wheel',
+      x: point.x,
+      y: point.y,
+      deltaX: event.deltaX,
+      deltaY: event.deltaY,
+    });
+  }, { passive: false });
+  viewport.addEventListener('keydown', (event) => {
+    event.preventDefault();
+    if (!remoteLogin.active || event.isComposing) return;
+    if (['Shift', 'Control', 'Alt', 'Meta', 'CapsLock'].includes(event.key)) return;
+    const modifiers = [];
+    if (event.altKey) modifiers.push('Alt');
+    if (event.ctrlKey) modifiers.push('Control');
+    if (event.metaKey) modifiers.push('Meta');
+    if (event.shiftKey) modifiers.push('Shift');
+    loginSend({
+      type: 'key',
+      key: event.key,
+      code: event.code,
+      modifiers,
+    });
+  });
+  viewport.addEventListener('paste', (event) => {
+    event.preventDefault();
+    if (!remoteLogin.active) return;
+    const text = (event.clipboardData && event.clipboardData.getData('text')) || '';
+    if (text) loginSend({ type: 'text', text: text.slice(0, 4000) });
+  });
+  img.addEventListener('dragstart', (event) => event.preventDefault());
+}
+
+bindLoginControls();
+
 $('#loginForm').addEventListener('submit', async (event) => {
   event.preventDefault();
   $('#loginError').textContent = '';
@@ -529,6 +982,7 @@ $('#loginForm').addEventListener('submit', async (event) => {
 });
 
 $('#logout').addEventListener('click', async () => {
+  if (remoteLogin.active) closeLoginModal(true);
   try { await api('/admin/logout', { method: 'POST' }); } catch (e) { /* ignore */ }
   state.status = null;
   state.apiKey = '';
@@ -647,6 +1101,7 @@ document.addEventListener('click', async (event) => {
 
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape') {
+    if (!$('#loginModal').classList.contains('hidden')) return;
     closeProxy();
     closeKeyModal();
     closeRawKey();

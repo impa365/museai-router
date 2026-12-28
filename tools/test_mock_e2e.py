@@ -107,7 +107,7 @@ def main():
         else:
             raise RuntimeError("uvicorn não subiu")
         h = requests.get(base + "/health").json()
-        assert h["version"] == "0.8.1", h
+        assert h["version"] == "0.9.0", h
 
         # conta mock
         r = requests.post(base + "/connect/muse/cookie", json={
