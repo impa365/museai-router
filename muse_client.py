@@ -696,7 +696,8 @@ class MockClient:
     def __init__(self) -> None:
         self.last_result: dict[str, Any] | None = None
 
-    def complete(self, account: dict[str, Any], prompt: str) -> dict[str, Any]:
+    def complete(self, account: dict[str, Any], prompt: str,
+                 thread_url: str | None = None) -> dict[str, Any]:
         text = f"[mock:{account.get('label')}] Recebi: {prompt[:400]}"
         result = {
             "text": text,
@@ -710,8 +711,9 @@ class MockClient:
         self.last_result = result
         return result
 
-    def stream(self, account: dict[str, Any], prompt: str):
-        result = self.complete(account, prompt)
+    def stream(self, account: dict[str, Any], prompt: str,
+               thread_url: str | None = None):
+        result = self.complete(account, prompt, thread_url)
         yield result["text"]
 
     def quota(self, account: dict[str, Any], sealed: dict[str, Any]) -> dict[str, Any]:

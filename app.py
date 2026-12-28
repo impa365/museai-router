@@ -50,6 +50,7 @@ from pix import (
     qr_png,
     qr_svg,
 )
+import tool_bridge
 from threads import ThreadStore
 from vault import CookieVault
 
@@ -552,6 +553,11 @@ class CookiePayload(BaseModel):
 class ChatMessage(BaseModel):
     role: str
     content: str | list[dict[str, Any]] | None = None
+    # Protocolo de ferramentas (OpenAI): chamadas feitas pelo assistente e
+    # resultados devolvidos pelo agente em role="tool".
+    name: str | None = None
+    tool_calls: list[dict[str, Any]] | None = None
+    tool_call_id: str | None = None
 
 
 class ChatRequest(BaseModel):
@@ -560,6 +566,9 @@ class ChatRequest(BaseModel):
     stream: bool = False
     temperature: float | None = None
     max_tokens: int | None = None
+    tools: list[dict[str, Any]] | None = None
+    tool_choice: str | dict[str, Any] | None = None
+    parallel_tool_calls: bool | None = None
     user: str | None = None
     account_id: str | None = None
     session_id: str | None = None
@@ -665,27 +674,63 @@ def _content_text(content: str | list[dict[str, Any]] | None) -> str:
     return ""
 
 
-def prompt_from(messages: list[ChatMessage]) -> str:
-    """Junta o histórico em um prompt (o router é stateless e pode trocar de conta)."""
+def _tool_names_by_id(messages: list[ChatMessage]) -> dict[str, str]:
+    """tool_call_id -> nome da ferramenta, a partir das chamadas do assistente."""
+    names: dict[str, str] = {}
+    for m in messages:
+        for call in m.tool_calls or []:
+            if isinstance(call, dict) and call.get("id"):
+                names[str(call["id"])] = tool_bridge.call_name(call)
+    return names
+
+
+def _tool_result_text(m: ChatMessage, names: dict[str, str]) -> str:
+    call_id = (m.tool_call_id or "").strip() or None
+    name = (m.name or "").strip() or (names.get(call_id or "") or None)
+    return tool_bridge.render_tool_result(name, call_id, _content_text(m.content))
+
+
+def prompt_from(messages: list[ChatMessage],
+                tools: tool_bridge.ToolContext | None = None) -> str:
+    """Junta o histórico em um prompt (o router é stateless e pode trocar de conta).
+
+    Com ferramentas ativas, acrescenta o catálogo e reescreve as chamadas
+    anteriores do assistente e os resultados (role="tool") via tool_bridge.
+    """
     system: list[str] = []
     turns: list[tuple[str, str]] = []
+    names = _tool_names_by_id(messages)
     for m in messages:
         role = (m.role or "").strip().lower()
+        if role in ("tool", "function"):
+            turns.append(("tool", _tool_result_text(m, names)))
+            continue
         text = _content_text(m.content).strip()
+        if role == "assistant" and m.tool_calls:
+            calls = tool_bridge.render_assistant_calls(m.tool_calls)
+            text = "\n".join(x for x in (text, calls) if x)
         if not text:
             continue
         if role in ("system", "developer"):
             system.append(text)
         else:
             turns.append((role, text))
-    if len(turns) == 1 and not system and turns[0][0] == "user":
+    instructions = tool_bridge.build_instructions(tools) if tools else ""
+    if len(turns) == 1 and not system and not instructions and turns[0][0] == "user":
         return turns[0][1]
     parts: list[str] = []
     if system:
         parts.append("Contexto e instruções:\n" + "\n\n".join(system))
+    if instructions:
+        parts.append(instructions)
     for role, text in turns:
+        if role == "tool":
+            parts.append(text)
+            continue
         label = "Assistente" if role == "assistant" else "Usuário"
         parts.append(f"{label}:\n{text}")
+    if instructions:
+        parts.append(tool_bridge.reminder(tools))
     return "\n\n".join(parts).strip()
 
 
@@ -714,6 +759,22 @@ def _user_turns(messages: list[ChatMessage]) -> list[str]:
         if (m.role or "").strip().lower() == "user"
         and _content_text(m.content).strip()
     ]
+
+
+def _inbound_turns(messages: list[ChatMessage]) -> list[str]:
+    """Tudo que o cliente acrescenta à conversa: falas do usuário e resultados
+    de ferramentas. É o que precisa chegar ao Muse em uma thread já aberta."""
+    names = _tool_names_by_id(messages)
+    turns: list[str] = []
+    for m in messages:
+        role = (m.role or "").strip().lower()
+        if role in ("tool", "function"):
+            turns.append(_tool_result_text(m, names))
+        elif role == "user":
+            text = _content_text(m.content).strip()
+            if text:
+                turns.append(text)
+    return turns
 
 
 def _session_from(request: Request, req: Any, messages: list[ChatMessage]) -> dict[str, Any]:
@@ -776,33 +837,36 @@ def _prompt_for_thread(
     messages: list[ChatMessage],
     record: dict[str, Any] | None,
     session: dict[str, Any],
+    tools: tool_bridge.ToolContext | None = None,
 ) -> tuple[str, list[str], str, bool]:
-    """Decide se envia o histórico completo (thread nova) ou só o novo turno."""
-    full_prompt = prompt_from(messages)
-    turns = _user_turns(messages)
-    first_hash = _hash_text(turns[0]) if turns else _hash_text(full_prompt)
+    """Decide se envia o histórico completo (thread nova) ou só o novo turno.
+
+    Os turnos contados são os do cliente (usuário + resultados de ferramentas),
+    para que um role="tool" novo seja enviado em vez de repetir o último pedido.
+    """
+    full_prompt = prompt_from(messages, tools)
+    turns = _inbound_turns(messages)
+    user_turns = _user_turns(messages)
+    first_hash = _hash_text(user_turns[0]) if user_turns else _hash_text(full_prompt)
     if not record or not record.get("thread_url"):
         return full_prompt, turns, first_hash, False
+
+    def incremental() -> str:
+        if len(turns) > count:
+            text = "\n\n".join(turns[count:])
+        elif turns:
+            text = turns[-1]
+        else:
+            return full_prompt
+        note = tool_bridge.reminder(tools) if tools else ""
+        return text + "\n\n" + note if note else text
 
     count = int(record.get("user_count") or 0)
     same_first = first_hash == (record.get("first_user_hash") or "")
     if session.get("explicit"):
-        if len(turns) > count:
-            text = "\n\n".join(turns[count:])
-        elif turns:
-            text = turns[-1]
-        else:
-            text = full_prompt
-        return text, turns, first_hash, True
-
+        return incremental(), turns, first_hash, True
     if same_first and len(turns) >= count:
-        if len(turns) > count:
-            text = "\n\n".join(turns[count:])
-        elif turns:
-            text = turns[-1]
-        else:
-            text = full_prompt
-        return text, turns, first_hash, True
+        return incremental(), turns, first_hash, True
     return full_prompt, turns, first_hash, False
 
 
@@ -1108,7 +1172,12 @@ def chat_completions(req: ChatRequest, request: Request, response: Response):
     key_id = _key_id(scope)
     session = _session_from(request, req, req.messages)
     record = _thread_for(key_id, session, allowed)
-    prompt, turns, first_hash, same_thread = _prompt_for_thread(req.messages, record, session)
+    tools = tool_bridge.ToolContext.from_request(
+        req.tools, req.tool_choice, req.parallel_tool_calls,
+    )
+    prompt, turns, first_hash, same_thread = _prompt_for_thread(
+        req.messages, record, session, tools,
+    )
     if not prompt.strip():
         raise HTTPException(status_code=400, detail="empty_prompt")
     record_account = record["account_id"] if record and same_thread else None
@@ -1134,12 +1203,35 @@ def chat_completions(req: ChatRequest, request: Request, response: Response):
                     "model": model,
                     "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
                 })
-                for delta in client.stream(account, prompt, thread_url=thread_url):
-                    yield _sse({
-                        "id": cid, "object": "chat.completion.chunk", "created": created,
-                        "model": model,
-                        "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}],
-                    })
+                finish = "stop"
+                if tools.active:
+                    # Com ferramentas, o texto é segurado: o envelope intermediário
+                    # não pode vazar e vira delta.tool_calls só no final.
+                    buffered: list[str] = []
+                    last_ping = time.time()
+                    for delta in client.stream(account, prompt, thread_url=thread_url):
+                        buffered.append(delta)
+                        if time.time() - last_ping >= 5:
+                            last_ping = time.time()
+                            yield ": keep-alive\n\n"
+                    result = getattr(client, "last_result", None) or {}
+                    parsed = tool_bridge.parse_response(
+                        "".join(buffered) or str(result.get("text") or ""), tools,
+                    )
+                    finish = parsed.finish_reason
+                    for delta in tool_bridge.stream_deltas(parsed):
+                        yield _sse({
+                            "id": cid, "object": "chat.completion.chunk", "created": created,
+                            "model": model,
+                            "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+                        })
+                else:
+                    for delta in client.stream(account, prompt, thread_url=thread_url):
+                        yield _sse({
+                            "id": cid, "object": "chat.completion.chunk", "created": created,
+                            "model": model,
+                            "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}],
+                        })
                 result = getattr(client, "last_result", None) or {}
                 _record_thread(
                     key_id, session, account["id"], result, turns, next_first,
@@ -1151,7 +1243,7 @@ def chat_completions(req: ChatRequest, request: Request, response: Response):
                 yield _sse({
                     "id": cid, "object": "chat.completion.chunk", "created": created,
                     "model": model,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
                 })
                 yield "data: [DONE]\n\n"
             except Exception as e:  # noqa: BLE001
@@ -1187,6 +1279,7 @@ def chat_completions(req: ChatRequest, request: Request, response: Response):
     )
     response.headers.update(_session_headers(session, account["id"], result.get("thread_url")))
     text = result.get("text", "")
+    parsed = tool_bridge.parse_response(text, tools)
     usage = result.get("usage") or {
         "prompt_tokens": max(1, len(prompt.split())),
         "completion_tokens": max(1, len(text.split())),
@@ -1200,8 +1293,8 @@ def chat_completions(req: ChatRequest, request: Request, response: Response):
         "choices": [
             {
                 "index": 0,
-                "message": {"role": "assistant", "content": text},
-                "finish_reason": "stop",
+                "message": tool_bridge.message_payload(parsed),
+                "finish_reason": parsed.finish_reason,
             }
         ],
         "usage": usage,
