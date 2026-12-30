@@ -293,6 +293,7 @@ O muse.ai não possui function calling nativo no chat web. O Muse Router **emula
 - Continuação: mande a mensagem `assistant` com `tool_calls`/`tool_use` e em seguida `role: "tool"` (Chat), `function_call_output` (Responses) ou `tool_result` (Anthropic) apontando para o `id`/`call_id`. O router continua a mesma thread no muse.ai e envia apenas o novo resultado de ferramenta.
 - Chamadas paralelas: o modelo pode devolver várias ferramentas na mesma resposta; os índices do streaming são estáveis (`0, 1, 2...`). Com `parallel_tool_calls: false` (ou `disable_parallel_tool_use: true`) é exigida no máximo uma.
 - `response_format`: `{"type":"json_object"}` ou `{"type":"json_schema","json_schema":{"name":"...","schema":{...}}}` (no Responses, `text.format`). O texto final é validado contra o schema; JSON inválido gera reparo e retry até 2 vezes. Quando `tools` e `response_format` coexistem, a chamada de ferramenta tem prioridade; se o modelo responder texto, ele precisa respeitar o JSON.
+- Tolerância na leitura (contribuição adaptada de `primocassiano`, PR #2 — veja [CREDITS.md](CREDITS.md)): além de `tool_calls`, o parser aceita `toolCalls`/`museToolCalls`/`muse_tool_calls`, tags `<tool_call>`, aspas tipográficas, nomes sem diferença de caixa e argumentos em `args`/`input`/`parameters`, reduzindo reparos desnecessários. A confirmação de envio no Playwright também ganhou evidência estrutural para prompts longos (catálogos de ferramentas).
 
 **Exemplo Chat Completions (curl)**
 ```bash
@@ -689,6 +690,7 @@ python tools/test_tools_v080.py        # tool calling: schemas, tool_choice, val
 python tools/test_mock_e2e.py          # E2E mock: tools/JSON nos 3 formatos (stream incluso) + rotas antigas
 python tools/test_media_detection.py   # detector de vídeo/capa/viewer em DOM de mentira (Playwright)
 python tools/test_remote_login.py      # v0.9.0: login remoto (WebSocket, screencast, cofre, auditoria, UI)
+python tools/test_send_evidence.py     # confirmação de envio do Playwright (prompts longos; contribuição PR #2)
 ```
 
 `tools/test_mock_e2e.py` sobe um uvicorn local em `MUSE_ROUTER_DATA_DIR` temporário e cobre
@@ -783,6 +785,7 @@ A AGPL é copyleft forte: se você modificar o projeto e oferecê-lo como servi�
 Se você precisa de uso fechado, white-label, SLA ou distribuição sem as obrigações da AGPL, existe **licença comercial**: [COMMERCIAL.md](COMMERCIAL.md).
 
 - Contribuições: [CONTRIBUTING.md](CONTRIBUTING.md) (inclui o CLA que permite o modelo dual).
+- Créditos e contribuições externas: [CREDITS.md](CREDITS.md) — obrigado a **primocassiano** (PR #2) pelas melhorias de confirmação de envio e tolerância do parser.
 - Segurança: [SECURITY.md](SECURITY.md).
 - **Aviso de risco e uso:** [DISCLAIMER.md](DISCLAIMER.md).
 - O painel mostra o link “Código-fonte · AGPL” no rodapé, cumprindo o espírito da seção 13 da AGPL.

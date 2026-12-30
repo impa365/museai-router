@@ -368,9 +368,62 @@ def teste_mock_reply():
     assert ok
 
 
+def teste_tolerancia_contribuicao():
+    """Tolerâncias de leitura adaptadas da contribuição de primocassiano (PR #2)."""
+    s = spec_for()
+    for text in (
+        '{"toolCalls":[{"name":"echo","arguments":{"text":"a"}}]}',
+        '{"museToolCalls":[{"name":"echo","arguments":{"text":"a"}}]}',
+        '{"muse_tool_calls":[{"name":"echo","arguments":{"text":"a"}}]}',
+    ):
+        status, parsed = T.parse_tool_attempt(text, s)
+        assert status == "ok", (text, status, parsed)
+        assert parsed == [{"name": "echo", "arguments": {"text": "a"}}], parsed
+
+    # aspas tipográficas / espaço duro
+    status, parsed = T.parse_tool_attempt(
+        '{“tool_calls”:[{“name”:“echo”,“arguments”:{“text”:“oi”}}]}', s,
+    )
+    assert status == "ok" and parsed == [{"name": "echo", "arguments": {"text": "oi"}}], (status, parsed)
+
+    # tags <tool_call> múltiplas, inclusive chamadas repetidas
+    tags = (
+        '<tool_call>{"name":"echo","arguments":{"text":"a"}}</tool_call>'
+        '<tool_call>{"name":"echo","arguments":{"text":"a"}}</tool_call>'
+    )
+    status, parsed = T.parse_tool_attempt(tags, s)
+    assert status == "ok" and len(parsed) == 2, (status, parsed)
+
+    # nome sem caixa + alias de argumentos (args/input/parameters)
+    status, parsed = T.parse_tool_attempt('{"name":"ECHO","args":{"text":"x"}}', s)
+    assert status == "ok" and parsed == [{"name": "echo", "arguments": {"text": "x"}}], (status, parsed)
+    status, parsed = T.parse_tool_attempt('{"name":"get_weather","parameters":{"city":"Recife"}}', s)
+    assert status == "ok" and parsed == [{"name": "get_weather", "arguments": {"city": "Recife"}}]
+    status, parsed = T.parse_tool_attempt('{"function":{"name":"Echo","input":{"text":"y"}}}', s)
+    assert status == "ok" and parsed == [{"name": "echo", "arguments": {"text": "y"}}]
+
+    # múltiplos objetos avulsos no mesmo texto
+    status, parsed = T.parse_tool_attempt(
+        '{"name":"echo","arguments":{"text":"a"}} e {"name":"get_weather","arguments":{"city":"SP"}}', s,
+    )
+    assert status == "ok" and [c["name"] for c in parsed] == ["echo", "get_weather"], parsed
+
+    # JSON estruturado com aspas tipográficas
+    ok, canonical, err = T.parse_structured("{“answer”:“sim”,“n”:2}", {
+        "type": "json_schema",
+        "schema": {
+            "type": "object",
+            "properties": {"answer": {"type": "string"}, "n": {"type": "integer"}},
+            "required": ["answer", "n"],
+            "additionalProperties": False,
+        },
+    })
+    assert ok and json.loads(canonical) == {"answer": "sim", "n": 2}, (ok, canonical, err)
+
+
 if __name__ == "__main__":
     for fn in (teste_normalizacao, teste_parse_e_validacao, teste_json_estruturado,
-               teste_execute_emulado, teste_mock_reply):
+               teste_execute_emulado, teste_mock_reply, teste_tolerancia_contribuicao):
         fn()
         print("ok", fn.__name__)
     print("todos os testes de tooling 0.8 passaram")

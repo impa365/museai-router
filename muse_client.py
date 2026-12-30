@@ -19,6 +19,7 @@ import queue
 import re
 import threading
 import time
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -1356,6 +1357,96 @@ def parse_quota(txt: str) -> dict[str, Any]:
     return out
 
 
+# --------------------------------------------------------------------------
+# Confirmação de envio (prompts longos / bolha recolhida)
+# --------------------------------------------------------------------------
+# Adaptado da contribuição de primocassiano na PR #2 (ver CREDITS.md):
+# prompts longos (por exemplo, catálogos de ferramentas) podem ter a bolha
+# do usuário re-renderizada ou cortada pelo Muse, então a confirmação não
+# pode depender só do começo literal do texto. O diagnóstico abaixo nunca
+# inclui o conteúdo do prompt nem da resposta.
+_LONG_PROMPT_CHARS = 200
+
+
+def _norm_text(text: str | None) -> str:
+    return " ".join((text or "").split())
+
+
+def _loose_text(text: str | None) -> str:
+    """Só letras/dígitos, sem caixa: ignora markdown, aspas e pontuação."""
+    return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", text or "")).casefold()
+
+
+def send_evidence(prompt: str, data: dict[str, Any], base: dict[str, Any] | None = None,
+                  base_users: int = 0) -> str | None:
+    """Devolve a evidência que confirma o envio, ou None.
+
+    `data` é o poll atual; `base`, o poll de antes de preencher o composer.
+    Composer vazio sozinho nunca confirma — é preciso nova bolha/atividade.
+    """
+    if not data:
+        return None
+    base = base or {}
+    users = int(data.get("users") or 0)
+    last_user = _norm_text(data.get("last_user_txt"))
+    found = bool(data.get("composer_found")) and "composer_found" in data
+    empty = bool(data.get("composer_empty")) if "composer_empty" in data else False
+
+    # 1) Evidência literal original: composer vazio + nova bolha com o início do prompt.
+    signature = _norm_text(prompt)[:40]
+    if found and empty and users > base_users and signature and signature in last_user:
+        return "literal"
+    if not (found and empty):
+        return None
+    grew = users > max(base_users, int(base.get("users") or 0))
+
+    # 2) Mesmo texto normalizado de outro jeito (ou bolha cortada).
+    if grew:
+        lp, lb = _loose_text(prompt), _loose_text(last_user)
+        if len(lp) >= 8 and len(lb) >= 8 and (lp[:24] in lb or lp.startswith(lb[:24])):
+            return "normalizado"
+
+    # 3) Prompt longo: confirmação estrutural pela bolha do usuário ou do agente.
+    if len(_norm_text(prompt)) >= _LONG_PROMPT_CHARS:
+        if grew and last_user:
+            return "estrutural-usuario"
+        cnt = int(data.get("cnt") or 0)
+        base_cnt = int(base.get("cnt") or 0)
+        txt = (data.get("txt") or "").strip()
+        base_txt = (base.get("txt") or "").strip()
+        if cnt > base_cnt:
+            return "estrutural-agente"
+        if data.get("stop") and txt and txt != base_txt:
+            return "estrutural-agente"
+    return None
+
+
+def send_diag(data: dict[str, Any], base: dict[str, Any] | None = None) -> str:
+    """Resumo seguro para erro/log: só contadores e booleanos, sem texto do usuário."""
+    base = base or {}
+    return (
+        f"composer_found={bool(data.get('composer_found'))} "
+        f"composer_empty={bool(data.get('composer_empty'))} "
+        f"composer_len={int(data.get('composer_len') or 0)} "
+        f"users={int(data.get('users') or 0)}/{int(base.get('users') or 0)} "
+        f"agents={int(data.get('cnt') or 0)}/{int(base.get('cnt') or 0)} "
+        f"bubbles={int(data.get('bubbles') or 0)} stop={bool(data.get('stop'))}"
+    )
+
+
+def _strip_agent_baseline(text: str, baseline: str) -> str:
+    """Remove a resposta anterior do agente quando a nova bolha do usuário não apareceu."""
+    text = (text or "").strip()
+    baseline = (baseline or "").strip()
+    if not baseline:
+        return text
+    if text == baseline:
+        return ""
+    if text.startswith(baseline):
+        return text[len(baseline):].lstrip("\r\n ")
+    return text
+
+
 class MockClient:
     mode = "mock"
     _PNG_1X1 = (
@@ -1487,7 +1578,17 @@ _POLL_JS = r"""() => {
     || document.querySelector('button[aria-label*="Interromper" i]'));
   const users = all.filter((b) => /chat-user-bubble/.test(b.className || '')).length;
   const lastUserBubble = all.filter((b) => /chat-user-bubble/.test(b.className || '')).pop();
+  const taVisivel = (e) => e.getClientRects().length > 0
+    && getComputedStyle(e).visibility !== 'hidden';
+  const tas = [...document.querySelectorAll('textarea')];
+  const ta = tas.find(taVisivel) || tas[0] || null;
+  const composer = ta ? (ta.value || '') : '';
   return JSON.stringify({
+    composer_found: !!ta,
+    composer_empty: !composer.trim(),
+    composer_len: composer.length,
+    bubbles: all.length,
+    agents: agents.length,
     cnt: nonEmpty.length,
     txt: nonEmpty.length ? txtOf(nonEmpty[nonEmpty.length - 1]) : '',
     after_cnt: afterNonEmpty.length,
@@ -1871,7 +1972,11 @@ class PlaywrightClient:
             time.sleep(0.3)
         return False
 
-    def _send(self, page, prompt: str, base_users: int = 0) -> None:
+    def _send(self, page, prompt: str, base_users: int = 0,
+              base: dict[str, Any] | None = None) -> str:
+        """Envia o prompt e devolve a evidência que confirmou o envio."""
+        if base is None:
+            base = self._poll(page)
         state = page.evaluate(_SET_INPUT_JS, prompt)
         if state != "set":
             raise RuntimeError(f"não consegui preencher o composer ({state})")
@@ -1885,29 +1990,27 @@ class PlaywrightClient:
             time.sleep(0.1)
         if not clicked:
             page.keyboard.press("Enter")
-        # Confirma que a mensagem saiu: o textarea esvaziou E uma nova bolha
-        # do usuário apareceu com o texto do prompt. Em thread existente,
-        # users > 0 sozinho não prova e uma bolha otimista pode desaparecer.
-        signature = " ".join(prompt.split())[:40]
+        # Confirma que a mensagem saiu (ver send_evidence). A checagem é feita
+        # duas vezes: uma bolha otimista pode desaparecer logo depois.
+        data: dict[str, Any] = {}
         deadline = time.time() + 20
         while time.time() < deadline:
             time.sleep(0.25)
             try:
-                empty = page.evaluate(
-                    "() => !((document.querySelector('textarea')||{}).value || '').trim()"
-                )
                 data = self._poll(page)
-                users = int(data.get("users") or 0)
-                last_user = " ".join((data.get("last_user_txt") or "").split())
-                if empty and users > base_users and signature in last_user:
+                if send_evidence(prompt, data, base, base_users):
                     time.sleep(0.5)
                     again = self._poll(page)
-                    last_again = " ".join((again.get("last_user_txt") or "").split())
-                    if int(again.get("users") or 0) > base_users and signature in last_again:
-                        return
+                    how = send_evidence(prompt, again, base, base_users)
+                    if how:
+                        return how
+                    data = again
             except Exception:  # noqa: BLE001
                 pass
-        raise RuntimeError("o muse.ai não aceitou a mensagem (envio não confirmado)")
+        raise RuntimeError(
+            "o muse.ai não aceitou a mensagem (envio não confirmado)"
+            f" [{send_diag(data, base)}]"
+        )
 
     def _read_cookies(self) -> tuple[dict[str, str], dict[str, int]]:
         values: dict[str, str] = {}
@@ -1986,33 +2089,43 @@ class PlaywrightClient:
             base = self._poll(page)
             base_users = int(base.get("users") or 0)
 
-            self._send(page, prompt, base_users)
+            how = self._send(page, prompt, base_users, base)
 
             deadline = time.time() + 300
             sent_at = time.time()
             last_text = ""
             stable_since = None
+            base_after = (base.get("after_txt") or "").strip()
+            # Quando o envio foi confirmado só pela atividade do agente, a nova
+            # bolha do usuário ainda pode não ter aparecido no DOM.
+            got_user = how in ("literal", "normalizado", "estrutural-usuario")
+            agent_ok = how == "estrutural-agente"
             while time.time() < deadline:
                 time.sleep(0.12)
                 data = self._poll(page)
+                if int(data.get("users") or 0) > base_users:
+                    got_user = True
                 text = (data.get("after_txt") or "").strip()
-                if text:
-                    if text != last_text:
-                        delta = text[len(last_text):] if text.startswith(last_text) else text
-                        if delta:
-                            emit(delta)
-                        last_text = text
-                        stable_since = time.time()
-                    elif stable_since is not None:
-                        idle = time.time() - stable_since
-                        # Stop visível = ainda gerando (pode estar pesquisando/multi-etapa).
-                        if not data.get("stop") and idle > 2.0:
-                            break
-                        if data.get("stop") and idle > 90.0:
-                            break
-                        if idle > 120.0:
-                            break
-                elif time.time() - sent_at > 14.0:
+                if not got_user and agent_ok:
+                    text = _strip_agent_baseline(text, base_after)
+                if got_user or (agent_ok and text):
+                    if text:
+                        if text != last_text:
+                            delta = text[len(last_text):] if text.startswith(last_text) else text
+                            if delta:
+                                emit(delta)
+                            last_text = text
+                            stable_since = time.time()
+                        elif stable_since is not None:
+                            idle = time.time() - stable_since
+                            # Stop visível = ainda gerando (pode estar pesquisando/multi-etapa).
+                            if not data.get("stop") and idle > 2.0:
+                                break
+                            if data.get("stop") and idle > 90.0:
+                                break
+                            if idle > 120.0:
+                                break
+                if not last_text and time.time() - sent_at > 14.0:
                     try:
                         tail = page.evaluate(
                             "() => (document.body ? document.body.innerText : '').slice(-800)"

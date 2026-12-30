@@ -23,7 +23,18 @@ MAX_TOOLS = 128
 
 _TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _FENCE_RE = re.compile(r"```(?:json|JSON)?\s*([\s\S]*?)```")
-_TOOL_CALLS_KEY_RE = re.compile(r"""["']tool_calls["']\s*:""")
+# O formato pedido é {"tool_calls": [...]}, mas alguns modelos variam o nome da
+# chave ou usam aspas tipográficas. Aceitamos esses sinônimos na leitura para
+# evitar reparos desnecessários (ideia adaptada da contribuição de
+# primocassiano na PR #2 — ver CREDITS.md).
+_ENVELOPE_KEYS = ("tool_calls", "toolCalls", "museToolCalls", "muse_tool_calls")
+_ENVELOPE_KEY_RE = re.compile(
+    r"""["'](?:tool_calls|toolCalls|museToolCalls|muse_tool_calls)["']\s*:"""
+)
+_TOOL_CALLS_KEY_RE = _ENVELOPE_KEY_RE
+_SMART_TRANSLATION = str.maketrans({
+    "\u201c": '"', "\u201d": '"', "\u2018": "'", "\u2019": "'", "\u00a0": " ",
+})
 _MOCK_TOOL_TRIGGER_RE = re.compile(
     r"\[tool:\s*([A-Za-z0-9_-]+)(?:\s+(\{[^\[\]]*\}))?\s*\]"
 )
@@ -402,29 +413,65 @@ def _json_candidates(text: str) -> list[str]:
     return candidates
 
 
-def _looks_like_tool_attempt(text: str, tool_names: set[str]) -> bool:
-    if _TOOL_CALLS_KEY_RE.search(text or ""):
-        return True
-    for candidate in _json_candidates(text):
+def _resolve_tool_name(name: str, tool_names: set[str]) -> str | None:
+    if name in tool_names:
+        return name
+    low = name.lower()
+    for known in tool_names:
+        if known.lower() == low:
+            return known
+    return None
+
+
+def _embedded_json_values(text: str, limit: int = 32) -> list[Any]:
+    """Extrai todos os objetos/arrays JSON decodificáveis do texto (inclusive tags)."""
+    values: list[Any] = []
+    decoder = json.JSONDecoder()
+    idx = 0
+    n = len(text or "")
+    while idx < n and len(values) < limit:
+        match = re.search(r"[\[{]", text[idx:])
+        if not match:
+            break
+        start = idx + match.start()
         try:
-            value = json.loads(candidate)
+            value, end = decoder.raw_decode(text, start)
         except Exception:  # noqa: BLE001
+            idx = start + 1
             continue
+        values.append(value)
+        idx = max(end, start + 1)
+    return values
+
+
+def _call_name_of(item: dict[str, Any]) -> str:
+    fn = item.get("function") if isinstance(item.get("function"), dict) else item
+    return str(fn.get("name") or item.get("name") or item.get("tool") or "").strip()
+
+
+def _call_has_arguments(item: dict[str, Any]) -> bool:
+    fn = item.get("function") if isinstance(item.get("function"), dict) else item
+    keys = ("arguments", "parameters", "input", "args")
+    return any(k in item for k in keys) or any(k in fn for k in keys)
+
+
+def _looks_like_tool_attempt(text: str, tool_names: set[str]) -> bool:
+    if _ENVELOPE_KEY_RE.search(text or ""):
+        return True
+    for value in _embedded_json_values(text):
         items = value if isinstance(value, list) else [value]
         for item in items:
             if not isinstance(item, dict):
                 continue
-            if "tool_calls" in item:
+            if any(k in item for k in _ENVELOPE_KEYS):
                 return True
-            fn = item.get("function") if isinstance(item.get("function"), dict) else item
-            name = fn.get("name") or item.get("tool")
-            if name in tool_names and ("arguments" in item or "parameters" in item or "input" in item or "arguments" in fn):
+            name = _call_name_of(item)
+            if _resolve_tool_name(name, tool_names) and _call_has_arguments(item):
                 return True
     return False
 
 
-def parse_tool_attempt(text: str, spec: dict[str, Any]) -> tuple[str, Any]:
-    """Classifica o texto do modelo em ('none', None) | ('ok', chamadas) | ('invalid', erro)."""
+def _parse_tool_attempt_once(text: str, spec: dict[str, Any]) -> tuple[str, Any]:
     tools = spec.get("tools") or []
     tool_names = {tool["name"] for tool in tools}
     if not tool_names:
@@ -432,33 +479,65 @@ def parse_tool_attempt(text: str, spec: dict[str, Any]) -> tuple[str, Any]:
     text = (text or "").strip()
     if not text:
         return "none", None
-    saw_json = False
-    for candidate in _json_candidates(text):
-        try:
-            value = json.loads(candidate)
-        except Exception:  # noqa: BLE001
-            continue
-        saw_json = True
-        if isinstance(value, dict) and "tool_calls" in value:
-            raw_list = value.get("tool_calls")
-            if not isinstance(raw_list, list) or not raw_list:
-                return "invalid", "tool_calls deve ser uma lista não vazia"
-            return _normalize_raw_calls(raw_list, tool_names)
-        if isinstance(value, list) and value and all(isinstance(x, dict) for x in value):
-            if any(
-                (x.get("name") or (x.get("function") or {}).get("name") or x.get("tool")) in tool_names
-                for x in value
-            ):
-                return _normalize_raw_calls(value, tool_names)
+
+    json_values = _embedded_json_values(text)
+    if not json_values:
+        for candidate in _json_candidates(text):
+            try:
+                json_values.append(json.loads(candidate))
+            except Exception:  # noqa: BLE001
+                continue
+    saw_json = bool(json_values)
+
+    # 1) Envelopes explícitos ({"tool_calls": [...]} ou sinônimos) / listas de chamadas.
+    for value in json_values:
         if isinstance(value, dict):
-            fn = value.get("function") if isinstance(value.get("function"), dict) else value
-            name = fn.get("name") or value.get("tool")
-            has_args = any(k in value for k in ("arguments", "parameters", "input")) or "arguments" in fn
-            if name in tool_names and has_args:
-                return _normalize_raw_calls([value], tool_names)
+            for key in _ENVELOPE_KEYS:
+                if key not in value:
+                    continue
+                saw_json = True
+                raw_list = value.get(key)
+                if isinstance(raw_list, dict):
+                    raw_list = [raw_list]
+                if not isinstance(raw_list, list) or not raw_list:
+                    return "invalid", "tool_calls deve ser uma lista não vazia"
+                return _normalize_raw_calls(raw_list, tool_names)
+        if isinstance(value, list) and value and all(isinstance(x, dict) for x in value):
+            if any(_resolve_tool_name(_call_name_of(x), tool_names) for x in value):
+                saw_json = True
+                return _normalize_raw_calls(value, tool_names)
+
+    # 2) Objetos de chamada avulsos (um por bloco/tag <tool_call>, repetidos inclusive).
+    singles: list[dict[str, Any]] = []
+    for value in json_values:
+        if not isinstance(value, dict) or any(k in value for k in _ENVELOPE_KEYS):
+            continue
+        if _resolve_tool_name(_call_name_of(value), tool_names) and _call_has_arguments(value):
+            singles.append(value)
+    if singles:
+        return _normalize_raw_calls(singles, tool_names)
+
     if not saw_json and _looks_like_tool_attempt(text, tool_names):
         return "invalid", "envelope de ferramenta não é um JSON válido"
+    if _ENVELOPE_KEY_RE.search(text):
+        return "invalid", "envelope de ferramenta não é um JSON válido"
     return "none", None
+
+
+def parse_tool_attempt(text: str, spec: dict[str, Any]) -> tuple[str, Any]:
+    """Classifica o texto do modelo em ('none', None) | ('ok', chamadas) | ('invalid', erro)."""
+    status, parsed = _parse_tool_attempt_once(text, spec)
+    if status == "ok":
+        return status, parsed
+    # Aspas tipográficas/Espaço duro costumam quebrar o JSON renderizado pelo site.
+    cleaned = (text or "").translate(_SMART_TRANSLATION)
+    if cleaned != (text or ""):
+        s2, p2 = _parse_tool_attempt_once(cleaned, spec)
+        if s2 == "ok":
+            return s2, p2
+        if status == "none" and s2 != "none":
+            return s2, p2
+    return status, parsed
 
 
 def _normalize_raw_calls(raw_list: list[Any], tool_names: set[str]) -> tuple[str, Any]:
@@ -467,14 +546,20 @@ def _normalize_raw_calls(raw_list: list[Any], tool_names: set[str]) -> tuple[str
         if not isinstance(item, dict):
             return "invalid", f"tool_calls[{index}] deve ser um objeto"
         fn = item.get("function") if isinstance(item.get("function"), dict) else item
-        name = str(fn.get("name") or item.get("name") or item.get("tool") or "").strip()
-        if not name:
+        raw_name = _call_name_of(item)
+        if not raw_name:
             return "invalid", f"tool_calls[{index}].name ausente"
-        if name not in tool_names:
-            return "invalid", f"ferramenta não declarada: {name[:80]}"
-        args = fn.get("arguments")
-        if args is None:
-            args = item.get("arguments", item.get("parameters", item.get("input", {})))
+        name = _resolve_tool_name(raw_name, tool_names)
+        if not name:
+            return "invalid", f"ferramenta não declarada: {raw_name[:80]}"
+        args: Any = None
+        for container in (fn, item):
+            for key in ("arguments", "parameters", "input", "args"):
+                if isinstance(container, dict) and key in container and container[key] is not None:
+                    args = container[key]
+                    break
+            if args is not None:
+                break
         if args is None:
             args = {}
         if isinstance(args, str):
@@ -531,19 +616,24 @@ def finalize_tool_calls(calls: list[dict[str, Any]], spec: dict[str, Any]) -> li
     return out
 
 
+def _first_json_from_text(text: str) -> tuple[bool, Any]:
+    for candidate in _json_candidates(text or ""):
+        try:
+            return True, json.loads(candidate)
+        except Exception:  # noqa: BLE001
+            continue
+    return False, None
+
+
 def parse_structured(text: str, response_format: dict[str, Any] | None) -> tuple[bool, str, str]:
     """Valida JSON/texto contra response_format. Devolve (ok, json_canonico, erro)."""
     if not response_format:
         return True, text, ""
-    value: Any = None
-    found = False
-    for candidate in _json_candidates(text):
-        try:
-            value = json.loads(candidate)
-            found = True
-            break
-        except Exception:  # noqa: BLE001
-            continue
+    found, value = _first_json_from_text(text)
+    if not found:
+        cleaned = (text or "").translate(_SMART_TRANSLATION)
+        if cleaned != (text or ""):
+            found, value = _first_json_from_text(cleaned)
     if not found:
         return False, "", "a resposta não contém um JSON válido"
     if response_format.get("type") == "json_object":
