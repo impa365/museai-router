@@ -280,7 +280,7 @@ Aceita `x-api-key` ou `Authorization: Bearer`. Também suporta `stream: true` (`
 
 **Imagens no chat (multimodal):** em `/v1/chat/completions`, `/v1/responses` (`input_image`) e `/v1/messages` (bloco `image`), imagens da última mensagem do usuário (`image_url`/base64) são anexadas de verdade no muse.ai. O texto recebe um fallback "Analise a imagem anexada." quando o turno é só imagem.
 
-**Clientes agênticos:** o router agora suporta **tool calling emulado** nos três formatos (veja abaixo). Se o seu cliente não enviar `tools` e o pedido for "crie um app", o agente do muse.ai ainda pode tentar criar o app no canvas da nuvem; nesse caso, comece a mensagem com `Responda em texto puro, sem criar aplicativos e sem usar o canvas:`. Com `tools`, as instruções de ferramenta já pedem para não usar o canvas.
+**Clientes agênticos:** o router suporta **tool calling emulado** nos três formatos (veja abaixo). Se o cliente não enviar `tools` e o pedido for "crie um app", o agente do muse.ai ainda pode tentar criar o app/artefato no canvas da nuvem e devolver apenas um texto ("já está pronto..."), sem criar arquivo na máquina local. Nesse caso, comece a mensagem do usuário com `Responda em texto puro, sem criar aplicativos e sem usar o canvas:` — o modelo tende a devolver o código completo e as instruções para salvar localmente. Com `tools`, as instruções de ferramenta já pedem para não usar o canvas. Se usar um agente dedicado no OpenCode (ex.: `~/.config/opencode/agents/muse.md`), mantenha o prompt de sistema curto e inclua a mesma regra: prompts longos com muitas regras podem fazer o muse.ai voltar ao modo criador de apps (orientação da PR #1, contribuição de `socialafranquiadigital` — veja [CREDITS.md](CREDITS.md)).
 
 ### Tool calling (function calling) e saída JSON (`v0.8.1`)
 
@@ -785,7 +785,7 @@ A AGPL é copyleft forte: se você modificar o projeto e oferecê-lo como servi�
 Se você precisa de uso fechado, white-label, SLA ou distribuição sem as obrigações da AGPL, existe **licença comercial**: [COMMERCIAL.md](COMMERCIAL.md).
 
 - Contribuições: [CONTRIBUTING.md](CONTRIBUTING.md) (inclui o CLA que permite o modelo dual).
-- Créditos e contribuições externas: [CREDITS.md](CREDITS.md) — obrigado a **primocassiano** (PR #2) pelas melhorias de confirmação de envio e tolerância do parser.
+- Créditos e contribuições externas: [CREDITS.md](CREDITS.md) — obrigado a **socialafranquiadigital** (PR #1) pela orientação de clientes agênticos/canvas e a **primocassiano** (PR #2) pelas melhorias de confirmação de envio e tolerância do parser.
 - Segurança: [SECURITY.md](SECURITY.md).
 - **Aviso de risco e uso:** [DISCLAIMER.md](DISCLAIMER.md).
 - O painel mostra o link “Código-fonte · AGPL” no rodapé, cumprindo o espírito da seção 13 da AGPL.

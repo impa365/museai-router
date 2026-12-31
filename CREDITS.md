@@ -1,5 +1,28 @@
 # Créditos e contribuições
 
+## socialafranquiadigital (Jr.Marques_Business) — PR #1
+
+Agradecemos a **socialafranquiadigital**
+([@socialafranquiadigital](https://github.com/socialafranquiadigital),
+Jr.Marques_Business) pela PR #1 — *"docs: instrução para clientes agênticos
+(OpenCode) responderem em texto puro em vez de criar apps no canvas"*.
+
+A contribuição foi incorporada ao `README.md`: quando o cliente não envia
+`tools`, o agente do muse.ai pode tentar criar o app no canvas da nuvem e
+devolver só um texto de confirmação; para obter código e instruções locais,
+comece a mensagem com `Responda em texto puro, sem criar aplicativos e sem usar
+o canvas:`. Também mantivemos a observação de que um prompt de sistema por
+agente (ex.: `~/.config/opencode/agents/muse.md`) deve ser curto e repetir a
+mesma regra — prompts longos com muitas regras fizeram o muse.ai voltar ao modo
+criador de apps.
+
+A PR foi aberta em 15/12/2026, antes do suporte a tool calling das versões
+0.8.x; o texto foi atualizado para o estado atual (o router já emula
+`tools`/`tool_calls` nos três formatos) sem perder a orientação para clientes
+que não usam ferramentas.
+
+Obrigado, socialafranquiadigital!
+
 ## primocassiano — PR #2 ("Add OpenAI tool-call bridge for local coding agents")
 
 Agradecemos a **primocassiano** ([@primocassiano](https://github.com/primocassiano))
